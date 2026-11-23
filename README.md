@@ -7,15 +7,18 @@ API access and `pip install` are typically unavailable. It ships site-specific s
 Slurm, quotas, AMD GPU profiling and energy measurement; a RAG knowledge base served over
 MCP; and an Anthropic-to-OpenAI proxy so you can route through alternative backends such as
 Aitta on LUMI. Skills are plain markdown that works with Claude Code, OpenCode and other
-frameworks, and the target is AMD Instinct GPU workloads on systems such as LUMI.
+frameworks, and the target is AMD Instinct GPU workloads on systems such as LUMI and
+Frontier.
 
 ## Features
 
 - **RAG knowledge base** — a managed remote MCP (the
   [LUMI AI Factory MCP](https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server)
-  is the default on LUMI) or a local ChromaDB built from cloned HPC docs
+  is the default on LUMI) or a local ChromaDB built from cloned HPC docs (the default on
+  Frontier, from the OLCF Frontier User Guide)
 - **Agent skills** — Slurm job management, resource and quota commands, GPU profiling with
-  `rocprofv3`, energy profiling with Omnistat
+  `rocprofv3`, energy profiling with Omnistat, and GPU frequency and power-cap experiments
+  on Frontier
 - **Runs where you want it** — on your own machine against the cluster over SSH, or on the
   login node itself
 - **Agent-agnostic** — generic skill format; Claude Code and OpenCode supported, others
@@ -28,6 +31,10 @@ frameworks, and the target is AMD Instinct GPU workloads on systems such as LUMI
 | Site | Skills | Knowledge base | Documentation |
 | ---- | ------ | -------------- | ------------- |
 | LUMI | Profiling, Resource Management, Slurm Job Management, Energy Consumption Profiling | Remote MCP ([LUMI AI Factory](https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server), default) **or** local ChromaDB | [LUMI User Guide](https://github.com/Lumi-supercomputer/lumi-userguide) |
+| Frontier (OLCF) | Profiling, Resource Management, Slurm Job Management, Energy Consumption Profiling, Frequency and Power Capping | Local ChromaDB, built by `hpc-assistant-init` on first run | [Frontier User Guide](https://docs.olcf.ornl.gov/systems/frontier_user_guide.html) ([source](https://github.com/olcf/olcf-user-docs)) |
+
+Frontier is supported on the login node ([option B below](#b-on-the-login-node)). Local mode
+and the remote-MCP knowledge base are LUMI-only for now.
 
 ## Quick start
 
@@ -111,6 +118,22 @@ export ANTHROPIC_API_KEY=your-key-here
 opencode
 ```
 
+On Frontier, load the Frontier module instead. It selects the site for you, and the first
+`hpc-assistant-init` clones the OLCF Frontier User Guide and builds the local knowledge
+base (this needs `build-db.sif` and `chroma-mcp.sif`; see
+[docs/on-cluster-setup.md](docs/on-cluster-setup.md)). Run it from a project directory on
+Orion, not `$HOME`:
+
+```bash
+module use $HOME/hpc-assistant/modulefiles
+module load hpc-assistant/1.0-frontier
+
+cd /lustre/orion/<project>/scratch/$USER/myapp
+hpc-assistant-init            # or: hpc-assistant-init --site FRONTIER
+export ANTHROPIC_API_KEY=your-key-here
+opencode
+```
+
 For a guided setup with all the options — including the local-ChromaDB knowledge base and
 Claude Code with Aitta — use the wizard, `bash setup/setup.sh`, and see
 [docs/on-cluster-setup.md](docs/on-cluster-setup.md).
@@ -177,11 +200,14 @@ instructions, plus optional `references/`. Setup copies them into `.opencode/ski
 
 | Skill | Scope | Description |
 | ----- | ----- | ----------- |
-| `profiling` | Generic | AMD GPU profiling with rocprofv3 (tracing, counters, Perfetto) |
-| `energy-profiling` | Generic | Energy consumption profiling with Omnistat |
+| `profiling` | Generic | AMD GPU profiling with rocprofv3 (tracing, counters, Perfetto), with LUMI and Frontier notes |
+| `energy-profiling` | Generic | Energy consumption profiling with Omnistat, including Frontier's `omnistat-wrapper` module |
 | `lumi-resource-management` | LUMI | Project quotas, billing units, storage allocations |
 | `lumi-slurm-job-management` | LUMI | Slurm job submission, partitions, containers, Python/PyTorch jobs |
-| `geak-optimization` | Generic (opt-in) | GEAK GPU kernel optimizer; not copied unless enabled at setup |
+| `frontier-resource-management` | Frontier | Allocations, filesystem quota, and project access on OLCF Frontier |
+| `frontier-slurm-job-management` | Frontier | Slurm jobs, partitions, Apptainer, and GPU binding on Frontier |
+| `frontier-frequency-power-capping` | Frontier | GPU frequency and power-cap experiments on Frontier MI250X |
+| `geak-optimization` | Generic (opt-in) | GEAK v4 GPU kernel optimizer; Frontier job helpers included; not copied unless enabled at setup |
 
 `geak-optimization` is opt-in: the setup wizard asks before copying it, or add
 `--with-skill geak-optimization` when you init a project. Local mode:
@@ -202,6 +228,20 @@ hpc-assistant-init --with-skill geak-optimization
 Enabling it copies the skill's instructions into the agent; it does not install GEAK
 itself. Once enabled, ask the agent to use it — e.g. *"Use GEAK to optimize kernel.hip"* —
 and it installs GEAK, builds the environment, and submits the optimization job.
+On Frontier, the skill's `scripts/frontier/` helpers install GEAK v4 and submit the job;
+read `skills/geak-optimization/references/frontier.md` first (MI250X is not a validated
+GEAK target).
+
+Frontier is a site: `hpc-assistant-init --site FRONTIER` copies the Frontier skills
+and, on first run, builds a local ChromaDB from the OLCF Frontier User Guide
+(`systems/frontier_user_guide.rst` in
+[olcf-user-docs](https://github.com/olcf/olcf-user-docs)). That needs `build-db.sif`
+and `chroma-mcp.sif` under `~/.local/share/hpc-assistant/sif/`. OpenCode starts the
+Chroma server from the image; there is no `chroma-mcp` instance to keep running.
+`setup/setup.sh` is the interactive alternative, not a required second step.
+Loading `hpc-assistant/1.0-frontier` sets `HPC_ASSISTANT_SITE`, which init uses
+when `--site` is omitted. Inference choices are the same as on LUMI (`anthropic`
+by default for init, or `aitta` / `custom-openai`).
 
 To add a site: create a directory under `skills/`, write its `SKILL.md`, add the skill name
 to `get_site_config` in `setup/config.sh` (`SITE_SKILLS` for always-on, `SITE_OPTIONAL_SKILLS`

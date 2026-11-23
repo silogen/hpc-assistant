@@ -27,7 +27,9 @@ Options:
   --model ID              Model id served by that endpoint (custom-openai only)
   --sif-path PATH         Path to aitta-proxy.sif (claude-code + aitta or
                           custom-openai only).
-  --site NAME             HPC site (default: LUMI)
+  --site NAME             HPC site: LUMI (default) or FRONTIER. When
+                          HPC_ASSISTANT_SITE is set (the Frontier module sets
+                          it), that value is the default.
   --with-skill NAME       Opt in to an optional skill (repeatable). Currently:
                           geak-optimization
   --no-optional-skills    Do not install optional skills (overrides a saved list)
@@ -79,6 +81,10 @@ Examples:
   export AITTA_TOKEN=... && opencode
   # Opt in to the GEAK kernel-optimizer skill (not installed by default):
   hpc-assistant-init --with-skill geak-optimization
+  # Frontier: skills plus a local ChromaDB of the Frontier User Guide.
+  # Pull build-db.sif and chroma-mcp.sif once; init builds the index.
+  # Also the default after `module load hpc-assistant/1.0-frontier`.
+  hpc-assistant-init --site FRONTIER
 EOF
 }
 
@@ -90,7 +96,7 @@ INFERENCE_BACKEND="anthropic"
 AITTA_PROXY_SIF="${AITTA_PROXY_SIF:-}"
 CUSTOM_API_BASE="${CUSTOM_API_BASE:-}"
 CUSTOM_MODEL="${CUSTOM_MODEL:-}"
-HPC_SITE="LUMI"
+HPC_SITE="$(printf '%s' "${HPC_ASSISTANT_SITE:-LUMI}" | tr '[:lower:]' '[:upper:]')"
 USE_DEFAULTS=true
 KB_BACKEND="remote-mcp"
 SAVE_CONFIG=true
@@ -135,7 +141,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --site)
-      HPC_SITE="$2"
+      HPC_SITE="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
       shift 2
       ;;
     --local)
@@ -326,6 +332,12 @@ if uses_litellm_proxy; then
     echo "             bash $SETUP_DIR/setup.sh     # save endpoint credentials"
     echo "             bash $SETUP_DIR/launch.sh    # starts the proxy + Claude Code"
   fi
+  echo ""
+fi
+
+if [[ "$KB_BACKEND" == "local-chroma" && "$LOCAL_MODE" != "true" ]]; then
+  echo "── Local Chroma knowledge base ──"
+  ensure_local_chroma_kb || exit 1
   echo ""
 fi
 

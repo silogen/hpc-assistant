@@ -46,22 +46,28 @@ detect_container_runtime() {
 
 # ── HPC site configuration ───────────────────────────────────────────────────
 # Sets: SITE_DOCS_REPO, SITE_DOCS_SUBPATH, SITE_DOCS_GLOB, SITE_DOCS_FILE_TYPE,
-#       SITE_COLLECTION, SITE_SKILLS, SITE_OPTIONAL_SKILLS, and (optionally)
-#       SITE_HAS_REMOTE_MCP, SITE_REMOTE_MCP_NAME, SITE_REMOTE_MCP_URL,
-#       SITE_REMOTE_MCP_TOOL, SITE_REMOTE_MCP_DESCRIPTION
+#       SITE_COLLECTION, SITE_SKILLS, SITE_OPTIONAL_SKILLS, SITE_SLURM_SKILL,
+#       SITE_DEFAULT_INFERENCE, and (optionally) SITE_HAS_REMOTE_MCP,
+#       SITE_REMOTE_MCP_*, SITE_KB_BACKEND.
+# SITE_KB_BACKEND, when set, is the only knowledge-base choice for that site and
+# is written to KB_BACKEND. An empty SITE_KB_BACKEND leaves KB_BACKEND to the caller.
+# SITE_DEFAULT_INFERENCE is what "use these defaults" selects: aitta or anthropic.
 get_site_config() {
   local site="$1"
 
-  # Reset optional remote-MCP fields so a previous site's values don't leak.
+  # Reset optional fields so a previous site's values don't leak.
   SITE_HAS_REMOTE_MCP="false"
   SITE_REMOTE_MCP_NAME=""
   SITE_REMOTE_MCP_URL=""
   SITE_REMOTE_MCP_TOOL=""
   SITE_REMOTE_MCP_DESCRIPTION=""
   SITE_OPTIONAL_SKILLS=""
+  SITE_KB_BACKEND=""
+  SITE_SLURM_SKILL=""
+  SITE_DEFAULT_INFERENCE="aitta"
 
   case "$site" in
-    LUMI)
+    LUMI|lumi)
       SITE_DOCS_REPO="https://github.com/Lumi-supercomputer/lumi-userguide.git"
       SITE_DOCS_SUBPATH="docs"
       SITE_DOCS_GLOB="**/*.md"
@@ -69,6 +75,7 @@ get_site_config() {
       SITE_COLLECTION="LUMI_documentation"
       SITE_SKILLS="profiling energy-profiling lumi-resource-management lumi-slurm-job-management"
       SITE_OPTIONAL_SKILLS="geak-optimization"
+      SITE_SLURM_SKILL="lumi-slurm-job-management"
       # LUMI AI Factory provides a public, regularly-updated MCP server
       # over the LUMI Docs and LUMI AI Guide knowledge base.
       # https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server
@@ -77,12 +84,35 @@ get_site_config() {
       SITE_REMOTE_MCP_URL="https://lumi-aif-agents.2.rahtiapp.fi/mcp"
       SITE_REMOTE_MCP_TOOL="retrieve_docs"
       SITE_REMOTE_MCP_DESCRIPTION="LUMI AI Factory MCP (LUMI Docs + LUMI AI Guide, managed by CSC)"
+      SITE_DEFAULT_INFERENCE="aitta"
+      ;;
+    FRONTIER|frontier)
+      # OLCF Frontier User Guide. The repo also documents other OLCF systems;
+      # index only this file.
+      # https://github.com/olcf/olcf-user-docs/blob/master/systems/frontier_user_guide.rst
+      # Loaded as plain text: build_db.py's olcf example does the same, and the
+      # container does not install the unstructured rst extra.
+      SITE_DOCS_REPO="https://github.com/olcf/olcf-user-docs.git"
+      SITE_DOCS_SUBPATH="systems"
+      SITE_DOCS_GLOB="frontier_user_guide.rst"
+      SITE_DOCS_FILE_TYPE="text"
+      SITE_COLLECTION="FRONTIER_documentation"
+      SITE_SKILLS="profiling energy-profiling frontier-resource-management frontier-slurm-job-management frontier-frequency-power-capping"
+      SITE_OPTIONAL_SKILLS="geak-optimization"
+      SITE_SLURM_SKILL="frontier-slurm-job-management"
+      SITE_KB_BACKEND="local-chroma"
+      # Aitta is the LUMI inference service. Frontier talks to Anthropic directly.
+      SITE_DEFAULT_INFERENCE="anthropic"
       ;;
     *)
       echo "Unknown site: $site" >&2
       return 1
       ;;
   esac
+
+  if [[ -n "$SITE_KB_BACKEND" ]]; then
+    KB_BACKEND="$SITE_KB_BACKEND"
+  fi
 }
 
 # ── Interactive helpers ────────────────────────────────────────────────────────
@@ -112,9 +142,11 @@ read_secret() {
 select_hpc_site() {
   echo "Select your HPC site:"
   echo "  1) LUMI"
+  echo "  2) Frontier (OLCF)"
   read -rp "Choice [1]: " choice
   case "$choice" in
     1|"") HPC_SITE="LUMI" ;;
+    2)    HPC_SITE="FRONTIER" ;;
     *) echo "Invalid choice." >&2; exit 1 ;;
   esac
   get_site_config "$HPC_SITE"
@@ -306,7 +338,7 @@ save_config() {
       echo "CHROMA_MCP_SIF=${CHROMA_MCP_SIF:-}"
       echo "BUILD_DB_SIF=${BUILD_DB_SIF:-}"
       echo "DOCS_DIR=${DOCS_DIR:-}"
-    else
+    elif [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
       echo "REMOTE_MCP_NAME=${SITE_REMOTE_MCP_NAME:-}"
       echo "REMOTE_MCP_URL=${SITE_REMOTE_MCP_URL:-}"
       echo "REMOTE_MCP_TOOL=${SITE_REMOTE_MCP_TOOL:-}"
@@ -360,6 +392,8 @@ prepare_system_prompt_vars() {
   COLLECTION="${COLLECTION:-$SITE_COLLECTION}"
   if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
     KB_INSTRUCTION="**Query the knowledge base** — use the \`${SITE_REMOTE_MCP_TOOL}\` tool from the \`${SITE_REMOTE_MCP_NAME}\` MCP server (${SITE_REMOTE_MCP_DESCRIPTION}) for site-specific documentation not covered by skills."
+  elif [[ "${KB_BACKEND:-local-chroma}" == "none" ]]; then
+    KB_INSTRUCTION="**Site documentation** — this site has no knowledge-base server. Use the installed skills, and say when you are going beyond them."
   else
     KB_INSTRUCTION="**Query the knowledge base** — use the chroma MCP tool (collection: \`${COLLECTION}\`) for site-specific documentation not covered by skills."
   fi
@@ -367,11 +401,15 @@ prepare_system_prompt_vars() {
 
 render_system_prompt() {
   local dest="$1"
-  if [[ "${USE_DEFAULTS:-false}" == "true" ]]; then
+  # The baked LUMI prompt names lumi-aif. Other sites render the shared template.
+  if [[ "${HPC_SITE}" == "LUMI" && "${USE_DEFAULTS:-false}" == "true" ]]; then
     cp "$SETUP_DIR/templates/lumi-system-prompt.md" "$dest"
   else
     prepare_system_prompt_vars
-    sed "s|{{HPC_SITE}}|${HPC_SITE}|g; s|{{KB_INSTRUCTION}}|${KB_INSTRUCTION}|g" \
+    sed \
+      -e "s|{{HPC_SITE}}|${HPC_SITE}|g" \
+      -e "s|{{KB_INSTRUCTION}}|${KB_INSTRUCTION}|g" \
+      -e "s|{{SLURM_SKILL}}|${SITE_SLURM_SKILL}|g" \
       "$SETUP_DIR/templates/system-prompt.md" > "$dest"
   fi
 }
@@ -380,7 +418,9 @@ render_opencode_json() {
   local dest="$1"
   # A custom endpoint has no pre-baked site template by definition — its URL and
   # model come from the user, so always render from the parameterized template.
-  if [[ "${USE_DEFAULTS:-false}" == "true" ]] && [[ "${INFERENCE_BACKEND:-aitta}" != "custom-openai" ]]; then
+  # Baked OpenCode files register the LUMI knowledge base. Other sites render the
+  # parameterized templates so inference stays the same and mcp stays empty.
+  if [[ "${HPC_SITE}" == "LUMI" && "${USE_DEFAULTS:-false}" == "true" ]] && [[ "${INFERENCE_BACKEND:-aitta}" != "custom-openai" ]]; then
     case "${INFERENCE_BACKEND:-aitta}" in
       aitta)     cp "$SETUP_DIR/templates/lumi-opencode-aitta.json" "$dest" ;;
       anthropic) cp "$SETUP_DIR/templates/lumi-opencode-anthropic.json" "$dest" ;;
@@ -392,11 +432,19 @@ render_opencode_json() {
     return 0
   fi
 
+  AITTA_API_BASE="${AITTA_API_BASE:-https://aitta-api.csc.fi/openai/v1}"
+  TARGET_MODEL="${TARGET_MODEL:-openai/gpt-oss-120b}"
+  ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-sonnet-4-6}"
+
   local oc_mcp_block="{}"
   if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
     oc_mcp_block="{ \"${SITE_REMOTE_MCP_NAME}\": { \"type\": \"remote\", \"url\": \"${SITE_REMOTE_MCP_URL}\", \"enabled\": true } }"
-  elif [[ -n "${CONTAINER_RT:-}" ]] && is_instance_running "chroma-mcp"; then
-    oc_mcp_block="{ \"chroma\": { \"type\": \"local\", \"command\": [\"${CONTAINER_RT}\", \"exec\", \"instance://chroma-mcp\", \"uvx\", \"chroma-mcp\", \"--client-type\", \"persistent\", \"--data-dir\", \"${CONTAINER_CHROMA_MOUNT}\"], \"enabled\": true, \"timeout\": 40000 } }"
+  elif [[ -n "${CONTAINER_RT:-}" && -n "${CHROMA_MCP_SIF:-}" && -n "${CHROMA_DATA_DIR:-}" ]]; then
+    # OpenCode starts this process itself, so no chroma-mcp instance is required.
+    # The published image CMD exits (Pydantic 2.14 removed eval_type_backport,
+    # which mcp==1.6.0 still imports). Pin Pydantic and exec the SIF directly.
+    # Servers live under mcp.servers; a numeric timeout is rejected.
+    oc_mcp_block="{ \"servers\": { \"chroma\": { \"type\": \"local\", \"command\": [\"${CONTAINER_RT}\", \"exec\", \"--bind\", \"${CHROMA_DATA_DIR}:${CONTAINER_CHROMA_MOUNT}\", \"${CHROMA_MCP_SIF}\", \"uvx\", \"--with\", \"pydantic<2.14\", \"chroma-mcp\", \"--client-type\", \"persistent\", \"--data-dir\", \"${CONTAINER_CHROMA_MOUNT}\"], \"timeout\": { \"startup\": 120000, \"request\": 60000 } } } }"
   fi
 
   case "${INFERENCE_BACKEND:-aitta}" in
@@ -598,11 +646,17 @@ register_claude_chroma_mcp() {
     echo "  WARNING: claude CLI not found — skipping chroma MCP registration." >&2
     return 0
   fi
+  if [[ -z "${CONTAINER_RT:-}" || -z "${CHROMA_MCP_SIF:-}" || -z "${CHROMA_DATA_DIR:-}" ]]; then
+    echo "  WARNING: chroma MCP not registered — container runtime or SIF path is unset." >&2
+    return 0
+  fi
   echo "  Registering chroma MCP with Claude Code..."
   claude mcp remove chroma 2>/dev/null || true
   claude mcp add chroma \
-    -- "$CONTAINER_RT" exec instance://chroma-mcp \
-    uvx chroma-mcp \
+    -- "$CONTAINER_RT" exec \
+    --bind "${CHROMA_DATA_DIR}:${CONTAINER_CHROMA_MOUNT}" \
+    "$CHROMA_MCP_SIF" \
+    uvx --with 'pydantic<2.14' chroma-mcp \
     --client-type persistent \
     --data-dir "$CONTAINER_CHROMA_MOUNT"
 }
@@ -616,7 +670,7 @@ configure_claude_code_project() {
 
   if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
     register_claude_remote_mcp
-  elif is_instance_running "chroma-mcp"; then
+  elif [[ "${KB_BACKEND:-}" == "local-chroma" ]]; then
     register_claude_chroma_mcp
   fi
 
@@ -1083,6 +1137,7 @@ save_module_init_config() {
 # ── Service management helpers ────────────────────────────────────────────────
 
 is_instance_running() {
+  [[ -n "${CONTAINER_RT:-}" ]] || return 1
   $CONTAINER_RT instance list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$1"
 }
 
@@ -1090,6 +1145,61 @@ is_proxy_reachable() {
   local host="$1" port="$2"
   # LiteLLM exposes an unauthenticated liveness probe at /health/liveliness.
   curl -sf --connect-timeout 3 "http://${host}:${port}/health/liveliness" > /dev/null 2>&1
+}
+
+# Clone the site docs and build the local Chroma index when it is not already
+# there. Uses the default SIF and data paths unless the caller set them.
+# OpenCode launches chroma-mcp from the SIF; this does not start an instance.
+ensure_local_chroma_kb() {
+  detect_container_runtime || return 1
+  BUILD_DB_SIF="${BUILD_DB_SIF:-$DEFAULT_SIF_DIR/build-db.sif}"
+  CHROMA_MCP_SIF="${CHROMA_MCP_SIF:-$DEFAULT_SIF_DIR/chroma-mcp.sif}"
+  CHROMA_DATA_DIR="${CHROMA_DATA_DIR:-$DEFAULT_CHROMA_DATA_DIR}"
+  DOCS_DIR="${DOCS_DIR:-$DEFAULT_DOCS_DIR}"
+  export BUILD_DB_SIF CHROMA_MCP_SIF CHROMA_DATA_DIR DOCS_DIR CONTAINER_RT
+
+  if [[ ! -f "$BUILD_DB_SIF" || ! -f "$CHROMA_MCP_SIF" ]]; then
+    echo "ERROR: local Chroma images not found." >&2
+    echo "  build-db   : $BUILD_DB_SIF" >&2
+    echo "  chroma-mcp : $CHROMA_MCP_SIF" >&2
+    echo "Pull them once, then re-run init:" >&2
+    echo "  mkdir -p \"$DEFAULT_SIF_DIR\" && cd \"$DEFAULT_SIF_DIR\"" >&2
+    echo "  $CONTAINER_RT build build-db.sif docker://docker.io/amdenterpriseai/hpc-assistant:build-db-latest" >&2
+    echo "  $CONTAINER_RT build chroma-mcp.sif docker://docker.io/amdenterpriseai/hpc-assistant:chroma-mcp-latest" >&2
+    return 1
+  fi
+
+  if [[ -d "$CHROMA_DATA_DIR" ]] && [[ -n "$(ls -A "$CHROMA_DATA_DIR" 2>/dev/null || true)" ]]; then
+    echo "  Chroma index already present at $CHROMA_DATA_DIR"
+    return 0
+  fi
+
+  if [[ -z "${SITE_DOCS_REPO:-}" ]]; then
+    echo "ERROR: $HPC_SITE has no documentation repository configured." >&2
+    return 1
+  fi
+
+  local docs_source="$DOCS_DIR"
+  if [[ -n "${SITE_DOCS_SUBPATH:-}" ]]; then
+    docs_source="$DOCS_DIR/$SITE_DOCS_SUBPATH"
+  fi
+
+  if [[ ! -d "$DOCS_DIR" ]]; then
+    echo "  Cloning $HPC_SITE documentation..."
+    mkdir -p "$(dirname "$DOCS_DIR")"
+    git clone "$SITE_DOCS_REPO" "$DOCS_DIR"
+  fi
+
+  mkdir -p "$CHROMA_DATA_DIR"
+  echo "  Building Chroma index (collection: ${SITE_COLLECTION})..."
+  $CONTAINER_RT run \
+    --bind "$docs_source:$CONTAINER_DOCS_MOUNT" \
+    --bind "$CHROMA_DATA_DIR:$CONTAINER_CHROMA_MOUNT" \
+    "$BUILD_DB_SIF" \
+    "$CONTAINER_DOCS_MOUNT" "$SITE_DOCS_GLOB" "$CONTAINER_CHROMA_MOUNT" \
+    --file-type "$SITE_DOCS_FILE_TYPE" --collection "$SITE_COLLECTION" \
+    --chunk-size 1000 --chunk-overlap 200 --batch-size 200
+  echo "  Knowledge base built at $CHROMA_DATA_DIR"
 }
 
 start_chroma_mcp() {

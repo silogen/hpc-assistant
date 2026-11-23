@@ -21,10 +21,7 @@ echo "Press Enter to accept defaults shown in [brackets]."
 echo ""
 
 # ── 1. Prerequisites ──────────────────────────────────────────────────────────
-
-detect_container_runtime
-echo "Container runtime: $CONTAINER_RT"
-echo ""
+# A container runtime is detected later, and only when this setup will start one.
 
 # ── 2. HPC site selection ────────────────────────────────────────────────────
 
@@ -34,10 +31,26 @@ echo ""
 # ── 3. Quick-start defaults ──────────────────────────────────────────────────
 
 echo "Default settings for ${HPC_SITE}:"
-echo "  Knowledge base : LUMI AI Factory remote MCP (lumi-aif)"
-echo "  Inference      : Aitta"
-echo "    API base URL : https://aitta-api.csc.fi/openai/v1"
-echo "    Model        : openai/gpt-oss-120b"
+if [[ "${SITE_KB_BACKEND:-}" == "local-chroma" ]]; then
+  echo "  Knowledge base : Local ChromaDB (collection: ${SITE_COLLECTION})"
+  echo "    Docs         : ${SITE_DOCS_REPO} (${SITE_DOCS_SUBPATH}/${SITE_DOCS_GLOB})"
+elif [[ "${SITE_KB_BACKEND:-}" == "none" ]]; then
+  echo "  Knowledge base : none (site skills only; no knowledge-base server)"
+else
+  echo "  Knowledge base : LUMI AI Factory remote MCP (lumi-aif)"
+fi
+case "${SITE_DEFAULT_INFERENCE:-aitta}" in
+  anthropic)
+    echo "  Inference      : Anthropic API"
+    echo "    Base URL     : https://api.anthropic.com"
+    echo "    Model        : claude-sonnet-4-6"
+    ;;
+  *)
+    echo "  Inference      : Aitta"
+    echo "    API base URL : https://aitta-api.csc.fi/openai/v1"
+    echo "    Model        : openai/gpt-oss-120b"
+    ;;
+esac
 echo ""
 read -rp "Use these defaults? [Y/n]: " choice
 case "$choice" in
@@ -49,7 +62,9 @@ echo ""
 # ── 4. Knowledge-base backend ────────────────────────────────────────────────
 # Sites with a managed remote MCP (e.g. LUMI) always use it — don't ask.
 
-if [[ "${SITE_HAS_REMOTE_MCP:-false}" == "true" ]]; then
+if [[ -n "${SITE_KB_BACKEND:-}" ]]; then
+  KB_BACKEND="$SITE_KB_BACKEND"
+elif [[ "${SITE_HAS_REMOTE_MCP:-false}" == "true" ]]; then
   KB_BACKEND="remote-mcp"
 elif [[ "$USE_DEFAULTS" == "true" ]]; then
   KB_BACKEND="remote-mcp"
@@ -61,11 +76,21 @@ fi
 # ── 5. Inference backend ─────────────────────────────────────────────────────
 
 if [[ "$USE_DEFAULTS" == "true" ]]; then
-  INFERENCE_BACKEND="aitta"
-  AITTA_API_BASE="https://aitta-api.csc.fi/openai/v1"
-  TARGET_MODEL="openai/gpt-oss-120b"
-  PROXY_PORT="8001"
-  read_secret "Aitta API token: " AITTA_TOKEN
+  case "${SITE_DEFAULT_INFERENCE:-aitta}" in
+    anthropic)
+      INFERENCE_BACKEND="anthropic"
+      ANTHROPIC_BASE_URL="https://api.anthropic.com"
+      ANTHROPIC_MODEL="claude-sonnet-4-6"
+      read_secret "Anthropic API key: " ANTHROPIC_API_KEY
+      ;;
+    *)
+      INFERENCE_BACKEND="aitta"
+      AITTA_API_BASE="https://aitta-api.csc.fi/openai/v1"
+      TARGET_MODEL="openai/gpt-oss-120b"
+      PROXY_PORT="8001"
+      read_secret "Aitta API token: " AITTA_TOKEN
+      ;;
+  esac
   echo ""
 else
   select_inference_backend
@@ -85,22 +110,38 @@ select_optional_skills
 
 # ── 8. Paths ─────────────────────────────────────────────────────────────────
 
+if [[ "$KB_BACKEND" == "local-chroma" ]] || uses_litellm_proxy; then
+  detect_container_runtime
+  echo "Container runtime: $CONTAINER_RT"
+  echo ""
+fi
+
 echo "── Container images (SIF files) ──"
 echo "Build instructions are in the README. Provide paths to pre-built SIF files."
 echo ""
 
 if [[ "$USE_DEFAULTS" == "true" ]]; then
-  # With defaults: remote-mcp + aitta. Proxy only needed for claude-code.
-  if [[ "$AGENT_FRAMEWORK" != "opencode" ]]; then
+  # The proxy is only for an OpenAI-compatible backend behind Claude Code.
+  # Anthropic (Frontier's default) talks to the API directly.
+  if uses_litellm_proxy; then
     read -rp "Path to aitta-proxy.sif [$DEFAULT_SIF_DIR/aitta-proxy.sif]: " INPUT
     AITTA_PROXY_SIF="${INPUT:-$DEFAULT_SIF_DIR/aitta-proxy.sif}"
   else
     AITTA_PROXY_SIF=""
   fi
-  BUILD_DB_SIF=""
-  CHROMA_MCP_SIF=""
-  CHROMA_DATA_DIR=""
-  DOCS_DIR=""
+  # A site pinned to local-chroma (Frontier) still needs these paths when the
+  # user accepts defaults; otherwise the docs clone has nowhere to go.
+  if [[ "$KB_BACKEND" == "local-chroma" ]]; then
+    BUILD_DB_SIF="$DEFAULT_SIF_DIR/build-db.sif"
+    CHROMA_MCP_SIF="$DEFAULT_SIF_DIR/chroma-mcp.sif"
+    CHROMA_DATA_DIR="$DEFAULT_CHROMA_DATA_DIR"
+    DOCS_DIR="$DEFAULT_DOCS_DIR"
+  else
+    BUILD_DB_SIF=""
+    CHROMA_MCP_SIF=""
+    CHROMA_DATA_DIR=""
+    DOCS_DIR=""
+  fi
 else
   if uses_litellm_proxy; then
     read -rp "Path to aitta-proxy.sif [$DEFAULT_SIF_DIR/aitta-proxy.sif]: " INPUT
@@ -143,6 +184,8 @@ if [[ "$KB_BACKEND" == "remote-mcp" ]]; then
   echo "  URL  : $SITE_REMOTE_MCP_URL"
   echo "  Tool : $SITE_REMOTE_MCP_TOOL"
   echo "Skipping local docs clone, build-db, and chroma-mcp instance."
+elif [[ "$KB_BACKEND" == "none" ]]; then
+  echo "No knowledge-base server for $HPC_SITE. The agent uses the installed site skills."
 else
   DOCS_SOURCE_DIR="$DOCS_DIR"
   if [[ -n "$SITE_DOCS_SUBPATH" ]]; then
@@ -255,6 +298,8 @@ echo "  HPC site        : $HPC_SITE"
 echo "  Knowledge base  : $KB_BACKEND"
 if [[ "$KB_BACKEND" == "remote-mcp" ]]; then
   echo "                    $SITE_REMOTE_MCP_NAME -> $SITE_REMOTE_MCP_URL"
+elif [[ "$KB_BACKEND" == "none" ]]; then
+  echo "                    none (site skills only)"
 else
   echo "                    chroma data: $CHROMA_DATA_DIR"
 fi

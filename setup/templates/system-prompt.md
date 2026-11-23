@@ -34,7 +34,7 @@ entry visited, so a single wide search degrades the filesystem for every user on
 machine. This applies to your own file-search tools exactly as it applies to shell
 commands — no approval prompt protects the machine from them.
 
-- NEVER search recursively from `/`, `/scratch`, `/project`, `/flash`, `/appl`, or any
+- NEVER search recursively from `/`, `/scratch`, `/project`, `/flash`, `/appl`, `/lustre`, or any
   project root. Start from the narrowest directory that can contain the answer.
 - Always bound a traversal: pass `-maxdepth` to `find`, and prefer a targeted glob
   over a recursive one. `find . -maxdepth 2 -name '*.py'` is acceptable;
@@ -50,7 +50,7 @@ commands — no approval prompt protects the machine from them.
 ### Job Scheduler (Slurm)
 
 Writing and submitting Slurm jobs is a core part of your job — use the
-`lumi-slurm-job-management` skill for correct partitions, examples, and best practices.
+`{{SLURM_SKILL}}` skill for correct partitions, examples, and best practices.
 
 - When writing job scripts, always include: partition, account, time limit, and node count.
 - Prefer conservative resource requests; over-requesting wastes billing units.

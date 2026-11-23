@@ -98,6 +98,13 @@ What setup wires up:
 The generated system prompt instructs the model to call `retrieve_docs` before falling back
 on general knowledge.
 
+### None — Frontier
+
+Frontier does not configure a knowledge-base server. `hpc-assistant-init --site FRONTIER`
+installs the Frontier skills and leaves inference on the existing choices (Anthropic by
+default, or Aitta, or a custom OpenAI-compatible endpoint). The system prompt tells the
+agent to stay within those skills.
+
 ### Local ChromaDB
 
 Clones the site's documentation repository, chunks and embeds it with `build-db.sif`, and

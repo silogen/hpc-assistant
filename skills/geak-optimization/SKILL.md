@@ -228,6 +228,10 @@ Useful for finding the fastest language for a given op shape.
 ## Site-specific references
 
 - **LUMI**: [references/lumi.md](references/lumi.md)
+- **Frontier (OLCF)**: [references/frontier.md](references/frontier.md). No container; helper
+  scripts in `scripts/frontier/` install GEAK once (`setup-geak.sh`) and handle the job life
+  cycle with JSON output (`geak_job.py submit | status | watch | cancel | list`). Read the
+  limits section first: MI250X (gfx90a) is not a validated GEAK target.
 
 ## Resources
 

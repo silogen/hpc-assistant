@@ -12,10 +12,12 @@ export PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=config.sh
 source "$SCRIPT_DIR/config.sh"
 
-# ── Load saved configuration ─────────────────────────────────────────────────
-
-detect_container_runtime
+# A container is required only for a local ChromaDB or the LiteLLM proxy.
 load_config
+
+if [[ "$KB_BACKEND" == "local-chroma" ]] || uses_litellm_proxy; then
+  detect_container_runtime
+fi
 
 echo "HPC Assistant — launching ($HPC_SITE / $KB_BACKEND / $INFERENCE_BACKEND / $AGENT_FRAMEWORK)"
 echo ""
@@ -30,6 +32,8 @@ if [[ "$KB_BACKEND" == "local-chroma" ]] && [[ -n "${CHROMA_MCP_SIF:-}" ]] && [[
   start_chroma_mcp
 elif [[ "$KB_BACKEND" == "remote-mcp" ]]; then
   echo "  Knowledge base served by remote MCP (${REMOTE_MCP_NAME:-$SITE_REMOTE_MCP_NAME} -> ${REMOTE_MCP_URL:-$SITE_REMOTE_MCP_URL}); no local instance to start."
+elif [[ "$KB_BACKEND" == "none" ]]; then
+  echo "  No knowledge-base server for $HPC_SITE."
 fi
 
 if uses_litellm_proxy && [[ -n "${AITTA_PROXY_SIF:-}" ]] && [[ -f "$AITTA_PROXY_SIF" ]]; then
@@ -47,16 +51,24 @@ if [[ "$AGENT_FRAMEWORK" == "claude-code" ]]; then
   CLAUDE_ARGS=()
 
   # Build system prompt — describes the KB tool that was wired up at setup time.
-  if [[ "$KB_BACKEND" == "remote-mcp" ]]; then
-    KB_DESCRIPTION="the \`${REMOTE_MCP_TOOL:-$SITE_REMOTE_MCP_TOOL}\` tool from the \`${REMOTE_MCP_NAME:-$SITE_REMOTE_MCP_NAME}\` MCP server"
+  if [[ "$KB_BACKEND" == "none" ]]; then
+    SYSTEM_PROMPT="You are an HPC assistant. For every task, follow this priority order:
+1. Check relevant SKILLs available to you. If there are relevant SKILLs, use them to answer the task.
+2. This site has no documentation knowledge-base server. Stay within the installed skills, and say when you are going beyond them.
+3. If no skill applies, check whether any other available MCP tools can address the task, and use them if applicable.
+4. Only then reason from general knowledge — and clearly state that your answer is based on general knowledge rather than site documentation."
   else
-    KB_DESCRIPTION="the chroma MCP tool"
-  fi
-  SYSTEM_PROMPT="You are an HPC assistant. For every task, follow this priority order:
+    if [[ "$KB_BACKEND" == "remote-mcp" ]]; then
+      KB_DESCRIPTION="the \`${REMOTE_MCP_TOOL:-$SITE_REMOTE_MCP_TOOL}\` tool from the \`${REMOTE_MCP_NAME:-$SITE_REMOTE_MCP_NAME}\` MCP server"
+    else
+      KB_DESCRIPTION="the chroma MCP tool"
+    fi
+    SYSTEM_PROMPT="You are an HPC assistant. For every task, follow this priority order:
 1. Check relevant SKILLs available to you. If there are relevant SKILLs, use them to answer the task.
 2. Query ${KB_DESCRIPTION} first to check whether the HPC documentation knowledge base contains information relevant to the task. If it does, base your answer on those results.
 3. If the knowledge base returns no useful results, check whether any other available MCP tools or skills can address the task, and use them if applicable.
 4. Only if neither the knowledge base nor any tool is applicable, reason through the task using your own knowledge — and clearly state that your answer is based on general knowledge rather than the site-specific documentation."
+  fi
 
   CLAUDE_ARGS+=(--append-system-prompt "$SYSTEM_PROMPT")
 

@@ -55,7 +55,7 @@ and `opencode.json` files are left unchanged unless you pass `--force`.
 
 | Flag | Purpose |
 | ---- | ------- |
-| `--site NAME` | HPC site (default: `LUMI`) |
+| `--site NAME` | HPC site: `LUMI` (default) or `FRONTIER`. Defaults to `HPC_ASSISTANT_SITE` when the Frontier module has set it |
 | `-d, --dir DIR` | Project directory (default: current directory) |
 | `-f, --force` | Overwrite existing agent config files |
 | `--framework opencode\|claude-code` | Agent framework (default: `opencode`) |
@@ -76,7 +76,12 @@ and `opencode.json` files are left unchanged unless you pass `--force`.
 
 **GEAK via the module:** enable the skill with `hpc-assistant-init --with-skill
 geak-optimization`. The skill (`skills/geak-optimization/`) covers building the GEAK
-environment and submitting a kernel-optimization job on LUMI.
+environment and submitting a kernel-optimization job. On Frontier, use the helpers in
+`skills/geak-optimization/scripts/frontier/` and read `references/frontier.md` first.
+
+**Frontier:** `module load hpc-assistant/1.0-frontier` then `hpc-assistant-init` installs
+the Frontier skills and does not configure a knowledge-base server. Inference flags are
+the same as on LUMI. Pass `--site LUMI` to initialize a LUMI project from that module.
 
 **For site operators:** install the tree under e.g. `/appl/local/laifs/hpc-assistant` and
 register `modulefiles/` in the site module path. The module resolves `HPC_ASSISTANT_ROOT`
@@ -120,19 +125,20 @@ bash setup/setup.sh
 
 The wizard will:
 
-1. Ask you to select your HPC site (LUMI)
-2. Use the site's managed remote MCP as the knowledge base automatically — LUMI ships one,
-   so there is nothing to build or host and no question is asked
-3. Offer default LUMI settings (Aitta + `openai/gpt-oss-120b`); accept with Enter to skip
+1. Ask you to select your HPC site (LUMI or Frontier)
+2. LUMI uses its managed remote MCP and does not ask. Frontier installs site skills and
+   does not configure a knowledge-base server
+3. Offer default settings (Aitta + `openai/gpt-oss-120b`); accept with Enter to skip
    the remaining questions
 4. Otherwise ask for the inference backend (Aitta, Anthropic, or your own
    OpenAI-compatible endpoint)
 5. Ask for the agent framework (Claude Code, OpenCode, or Generic)
-6. (LUMI only) Optionally enable GEAK kernel optimization, prompting for an Anthropic key
+6. Optionally enable GEAK (`geak-optimization`). This copies the skill; it does not
+   install GEAK itself
 7. Prompt for SIF paths where needed
 8. (Local-ChromaDB only) Clone the site documentation and build the knowledge base
 9. Start the services that path requires as Singularity instances — none, for OpenCode +
-   Aitta
+   Aitta, and none for Frontier's default path
 10. Install skills and configure MCP for the selected framework
 
 ### 3. Launch
