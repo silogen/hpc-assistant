@@ -236,6 +236,10 @@ opencode
 Model traffic goes from your machine to the provider. Nothing is sent to a model provider
 from the cluster.
 
+You can start the session inside AXIS or MicroSandbox (`--sandbox --sandbox-backend …`)
+so that the bridge is the agent's only route to the cluster. See
+[SANDBOX.md](SANDBOX.md).
+
 If you use Claude Code with Aitta or another OpenAI-compatible endpoint, you still need
 the LiteLLM translation proxy, because Claude Code speaks only the Anthropic API. In local
 mode that proxy runs on your machine instead of on a shared node.
@@ -321,6 +325,15 @@ Edits of `opencode.json`, `.hpc-assistant.json`, `AGENTS.md`, and `CLAUDE.md` ar
 denied. Those files are the policy; rewriting them from inside the session is how
 the bound disappears. Change them yourself, outside the assistant.
 
+## Running the agent in a sandbox
+
+The permission overlay asks the agent to stay inside its bounds. With
+`hpc-assistant-local-setup --sandbox --sandbox-backend axis|microsandbox`,
+[AXIS](https://github.com/ROCm/axis) or
+[MicroSandbox](https://github.com/microsandbox/microsandbox) has the operating system
+enforce them instead. You must choose the backend (no OS default). The bridge runs
+outside the sandbox and is its only way to the cluster. See [SANDBOX.md](SANDBOX.md).
+
 ## Limitations today
 
 - **Nothing syncs your files for you.** The bridge reads and writes individual files within
@@ -374,3 +387,6 @@ the host alias), or `list_dir` / `find` over a large tree such as
 **The agent wants to `grep` the cluster.** It should not. If it happens repeatedly, check
 that the local-mode section is present in your `AGENTS.md` or `CLAUDE.md` — re-run
 `hpc-assistant-init --local --force` to restore it.
+
+Sandboxed sessions: [SANDBOX.md](SANDBOX.md).
+

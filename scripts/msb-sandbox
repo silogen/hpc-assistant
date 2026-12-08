@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+#
+# Launch OpenCode inside MicroSandbox from the project Sandboxfile.
+# Prefers: msb run --file|--conf Sandboxfile -- opencode
+# (adds --net public,host --tty --name/--replace for host MCP + stable name).
+# Falls back to expanding Sandboxfile to CLI flags when the installed msb has
+# neither --file nor --conf. See docs/SANDBOX.md.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: msb-sandbox [-C DIR] [--file PATH] [--dry-run] [--] [command...]
+
+  -C DIR         Project directory (default: cwd)
+  --file PATH    Sandboxfile (default: DIR/Sandboxfile)
+  --dry-run      Print the msb command and exit
+  -h, --help     Show this help
+
+Default command: opencode (Sandboxfile scripts.opencode → /opt/opencode/bin/opencode)
+EOF
+}
+
+PROJECT_DIR="$PWD"
+SANDBOXFILE=""
+DRY_RUN=false
+PASSTHRU=()
+OPENCODE_STAGE="${MICROSANDBOX_OPENCODE_BIN_DIR:-$HOME/.local/share/opencode-bin}/opencode"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C) PROJECT_DIR="$2"; shift 2 ;;
+    --file) SANDBOXFILE="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; PASSTHRU+=("$@"); break ;;
+    *) PASSTHRU+=("$1"); shift ;;
+  esac
+done
+
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+SANDBOXFILE="${SANDBOXFILE:-$PROJECT_DIR/Sandboxfile}"
+
+if [[ ! -f "$SANDBOXFILE" ]]; then
+  echo "msb-sandbox: missing $SANDBOXFILE (run hpc-assistant-local-setup --sandbox --sandbox-backend microsandbox first)" >&2
+  exit 1
+fi
+if ! command -v msb >/dev/null 2>&1; then
+  echo "msb-sandbox: msb not on PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$OPENCODE_STAGE" ]]; then
+  echo "msb-sandbox: missing executable $OPENCODE_STAGE" >&2
+  echo "  Re-run: hpc-assistant-local-setup --sandbox --sandbox-backend microsandbox --force" >&2
+  echo "  (stages an OpenCode copy; virtiofs mounts are not executable)" >&2
+  exit 1
+fi
+
+cd "$PROJECT_DIR"
+
+if [[ ${#PASSTHRU[@]} -eq 0 ]]; then
+  PASSTHRU=(opencode)
+fi
+
+# Prefer native config load. Match whole flags only: --mount-file must not count as --file.
+msb_help="$(msb run --help 2>&1 || true)"
+FILE_FLAG=""
+if printf '%s\n' "$msb_help" | grep -Eq '(^|[[:space:]])--file([[:space:]]|,|$)'; then
+  FILE_FLAG=--file
+elif printf '%s\n' "$msb_help" | grep -Eq '(^|[[:space:]])--conf([[:space:]]|,|$)'; then
+  FILE_FLAG=--conf
+fi
+
+if [[ -n "$FILE_FLAG" ]]; then
+  # --net public,host: guest reaches host.microsandbox.internal (Sandboxfile network
+  # cannot express the host profile). --tty / --name / --replace are CLI-only.
+  # Pass through Anthropic key only when set (msb rejects unset ${ANTHROPIC_API_KEY} in YAML).
+  CMD=(
+    msb run "$FILE_FLAG" "$SANDBOXFILE"
+    --net public,host
+    --tty
+    --name hpc-assistant
+    --replace
+  )
+  if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+    CMD+=(-e ANTHROPIC_API_KEY)
+  elif [[ "$DRY_RUN" != "true" ]]; then
+    echo "msb-sandbox: ANTHROPIC_API_KEY unset — guest will not see your host OpenCode auth." >&2
+    echo "  Once: HOME=\"$PROJECT_DIR/.hpc-assistant/home\" opencode auth login" >&2
+    echo "  Or:   export ANTHROPIC_API_KEY   # this helper then passes -e" >&2
+  fi
+  CMD+=(-- "${PASSTHRU[@]}")
+  if [[ "$DRY_RUN" == "true" ]]; then
+    printf '%q ' "${CMD[@]}"
+    printf '\n'
+    exit 0
+  fi
+  exec "${CMD[@]}"
+fi
+
+# Expand path: default guest binary when caller asked for bare "opencode".
+if [[ ${#PASSTHRU[@]} -eq 1 && "${PASSTHRU[0]}" == "opencode" ]]; then
+  PASSTHRU=(/opt/opencode/bin/opencode)
+fi
+
+export MSB_SANDBOX_DRY_RUN="$DRY_RUN"
+export MSB_SANDBOX_OPENCODE_STAGE="$OPENCODE_STAGE"
+python3 - "$SANDBOXFILE" "${PASSTHRU[@]}" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+dry = os.environ.get("MSB_SANDBOX_DRY_RUN") == "true"
+cmd_args = sys.argv[2:]
+opencode_stage = os.environ.get(
+    "MSB_SANDBOX_OPENCODE_STAGE",
+    str(Path.home() / ".local/share/opencode-bin/opencode"),
+)
+text = path.read_text(encoding="utf-8")
+
+
+def expand(value: str) -> str:
+    home = os.environ.get("HOME", "")
+    user = os.environ.get("USER", os.environ.get("USERNAME", ""))
+    value = value.replace("${HOME}", home).replace("$HOME", home)
+    value = value.replace("${USER}", user).replace("$USER", user)
+    for key, val in os.environ.items():
+        value = value.replace(f"${{{key}}}", val)
+    return value
+
+
+def strip_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+fields = {
+    "image": "ubuntu",
+    "cpus": None,
+    "memory": None,
+    "workdir": None,
+    "network": "public,host",
+}
+mounts, env = [], {}
+section = None
+
+for raw in text.splitlines():
+    if raw.strip().startswith("#") or not raw.strip():
+        continue
+    top = raw.split(":", 1)[0].strip() if ":" in raw else ""
+    if not raw.startswith(" ") and top in {"mounts", "env", "scripts", "network", "patches"}:
+        section = top
+        if section == "network":
+            rest = raw.split(":", 1)[1].strip()
+            if rest:
+                fields["network"] = expand(strip_quotes(rest))
+                section = None
+        continue
+    if section in {"scripts", "patches"}:
+        continue
+    if section == "mounts" and raw.strip().startswith("- "):
+        mounts.append(expand(strip_quotes(raw.strip()[2:])))
+        continue
+    if section == "env" and ":" in raw:
+        key, val = raw.strip().split(":", 1)
+        env[key.strip()] = expand(strip_quotes(val))
+        continue
+    if ":" in raw and not raw.startswith(" "):
+        key, val = raw.split(":", 1)
+        key, val = key.strip(), expand(strip_quotes(val.strip()))
+        if key in fields:
+            fields[key] = val
+
+# Native --conf cannot express the host profile; always compose public+host on expand.
+net = fields["network"] or "public,host"
+if "host" not in net.split(","):
+    net = f"{net},host" if net else "public,host"
+
+argv = ["msb", "run", "--tty", "--name", "hpc-assistant", "--replace", "--net", net]
+if fields["cpus"]:
+    argv += ["--cpus", str(fields["cpus"])]
+if fields["memory"]:
+    argv += ["--memory", fields["memory"]]
+for mount in mounts:
+    # Never bind-mount OpenCode: virtiofs mounts are not executable in the guest.
+    if "/opt/opencode" in mount or ".opencode/bin" in mount or "opencode-bin" in mount:
+        continue
+    src, sep, rest = mount.partition(":")
+    if src in (".", "./") or src.startswith("./"):
+        src_path = (path.parent / src).resolve()
+        mount = f"{src_path}:{rest}" if sep else str(src_path)
+    argv += ["--mount-dir", mount]
+# Copy into guest rootfs (executable); mounts of the binary get EACCES.
+argv += ["--copy-file", f"{opencode_stage}:/opt/opencode/bin/opencode"]
+if fields["workdir"]:
+    argv += ["--workdir", fields["workdir"]]
+passthrough_env = {"USER", "ANTHROPIC_API_KEY", "AITTA_TOKEN", "CUSTOM_API_KEY"}
+for key, val in env.items():
+    if key in passthrough_env or re.fullmatch(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", val or ""):
+        argv += ["-e", key]
+    else:
+        argv += ["-e", f"{key}={val}"]
+argv.append(fields["image"])
+argv += ["--", *cmd_args]
+
+if dry:
+    import shlex
+
+    print(" ".join(shlex.quote(a) for a in argv))
+    raise SystemExit(0)
+
+os.execvp(argv[0], argv)
+PY

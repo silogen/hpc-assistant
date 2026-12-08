@@ -53,6 +53,15 @@ Local mode (agent runs on your own machine, cluster reached over SSH):
   --file-access MODE      How files are shared with the cluster. Only rsync is
                           supported; see docs/LOCAL-MODE.md.
   --partition NAME        Default Slurm partition (default: small-g)
+  --sandbox               With --local and OpenCode: prepare the project for a
+                          sandbox backend. Requires --sandbox-backend or
+                          SANDBOX_BACKEND (axis|microsandbox). No OS default.
+                          The hpc bridge is registered over loopback HTTP with a
+                          token in .hpc-assistant/. AXIS on macOS needs the project
+                          outside your home directory and /Volumes. See
+                          docs/SANDBOX.md.
+  --sandbox-backend NAME  axis or microsandbox (required with --sandbox unless
+                          SANDBOX_BACKEND is set; CLI wins over env).
 
 Examples:
   module load hpc-assistant
@@ -101,6 +110,8 @@ USE_DEFAULTS=true
 KB_BACKEND="remote-mcp"
 SAVE_CONFIG=true
 LOCAL_MODE=false
+SANDBOX_MODE=false
+SANDBOX_BACKEND_CLI=""
 REMOTE_HOST="${REMOTE_HOST:-}"
 REMOTE_ROOT="${REMOTE_ROOT:-}"
 SLURM_ACCOUNT="${SLURM_ACCOUNT:-}"
@@ -147,6 +158,18 @@ while [[ $# -gt 0 ]]; do
     --local)
       LOCAL_MODE=true
       shift
+      ;;
+    --sandbox)
+      SANDBOX_MODE=true
+      shift
+      ;;
+    --sandbox-backend)
+      if [[ -z "${2:-}" || "$2" == -* ]]; then
+        echo "ERROR: --sandbox-backend requires axis or microsandbox" >&2
+        exit 1
+      fi
+      SANDBOX_BACKEND_CLI="$2"
+      shift 2
       ;;
     --remote-host)
       REMOTE_HOST="$2"
@@ -220,6 +243,7 @@ export AITTA_PROXY_SIF
 export CUSTOM_API_BASE
 export CUSTOM_MODEL
 export LOCAL_MODE
+export SANDBOX_MODE
 export LOCAL_ROOT="$PROJECT_TARGET"
 export REMOTE_HOST
 export REMOTE_ROOT
@@ -275,6 +299,80 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
   fi
 fi
 
+SANDBOX_POLICY=""
+if [[ "$SANDBOX_MODE" == "true" ]]; then
+  if [[ "$LOCAL_MODE" != "true" ]]; then
+    echo "ERROR: --sandbox requires --local: the sandbox runs the agent on this machine." >&2
+    exit 1
+  fi
+  if [[ "$AGENT_FRAMEWORK" != "opencode" ]]; then
+    echo "ERROR: --sandbox supports OpenCode only." >&2
+    exit 1
+  fi
+  case "$(uname -s)" in
+    Darwin|Linux) ;;
+    *)
+      echo "ERROR: --sandbox supports macOS and Linux/WSL only." >&2
+      echo "       On Windows, run setup inside WSL." >&2
+      exit 1
+      ;;
+  esac
+  # CLI wins over env; neither set → fail closed (no OS default).
+  if [[ -n "$SANDBOX_BACKEND_CLI" ]]; then
+    SANDBOX_BACKEND="$SANDBOX_BACKEND_CLI"
+  elif [[ -z "${SANDBOX_BACKEND:-}" ]]; then
+    echo "ERROR: --sandbox requires --sandbox-backend axis|microsandbox" >&2
+    echo "       (or set SANDBOX_BACKEND). There is no OS-based default." >&2
+    echo "       Examples:" >&2
+    echo "         hpc-assistant-local-setup --sandbox --sandbox-backend axis ..." >&2
+    echo "         hpc-assistant-local-setup --sandbox --sandbox-backend microsandbox ..." >&2
+    exit 1
+  fi
+  case "$SANDBOX_BACKEND" in
+    axis|microsandbox) ;;
+    *)
+      echo "ERROR: unknown --sandbox-backend '$SANDBOX_BACKEND' (use axis or microsandbox)." >&2
+      exit 1
+      ;;
+  esac
+  case "$SANDBOX_BACKEND" in
+    axis)
+      if ! command -v axis >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/axis" ]]; then
+        echo "ERROR: --sandbox-backend axis needs the axis binary on PATH" >&2
+        echo "       (or at ~/.local/bin/axis). Install: https://github.com/ROCm/axis" >&2
+        exit 1
+      fi
+      # macOS AXIS denies all of ~ and /Volumes; a denied folder hides everything in it.
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        case "$(cd "$PROJECT_TARGET" && pwd -P)/" in
+          "$(cd "$HOME" && pwd -P)"/*|/Volumes/*)
+            echo "ERROR: AXIS on macOS needs the project outside your home directory and /Volumes." >&2
+            echo "       The AXIS sandbox denies both, and a denied folder hides everything inside it," >&2
+            echo "       so the agent could not read a project there. For example:" >&2
+            echo "         mkdir -p /Users/Shared/hpc-sandbox/myapp && cd /Users/Shared/hpc-sandbox/myapp" >&2
+            exit 1
+            ;;
+        esac
+      fi
+      if [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
+        sandbox_custom_endpoint "$CUSTOM_API_BASE" >/dev/null || exit 1
+      fi
+      SANDBOX_POLICY="$(sandbox_policy_path "$PROJECT_TARGET")" || exit 1
+      ;;
+    microsandbox)
+      if ! command -v msb >/dev/null 2>&1; then
+        echo "ERROR: --sandbox-backend microsandbox needs msb on PATH." >&2
+        echo "       Install: https://github.com/microsandbox/microsandbox" >&2
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          echo "       Note: MicroSandbox on macOS is experimental until smoke-tested." >&2
+        fi
+        exit 1
+      fi
+      ;;
+  esac
+  export SANDBOX_BACKEND
+fi
+
 ENABLED_OPTIONAL_SKILLS=""
 if [[ "$CLEAR_OPTIONAL_SKILLS" != "true" ]]; then
   load_saved_optional_skills
@@ -307,6 +405,17 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
   echo "  File access    : $FILE_ACCESS_MODE"
   if [[ "$FILE_ACCESS_MODE" == "sshfs" ]]; then
     echo "  Mountpoint     : $SSHFS_MOUNTPOINT"
+  fi
+  if [[ "$SANDBOX_MODE" == "true" ]]; then
+    case "${SANDBOX_BACKEND}" in
+      microsandbox)
+        echo "  Sandbox        : MicroSandbox (msb), Sandboxfile"
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+          echo "                   (experimental on macOS until smoke-tested)"
+        fi
+        ;;
+      axis) echo "  Sandbox        : AXIS, policy $SANDBOX_POLICY" ;;
+    esac
   fi
 fi
 echo "  Framework      : $AGENT_FRAMEWORK"
@@ -367,7 +476,14 @@ fi
 echo ""
 echo "Next steps:"
 echo "  cd $PROJECT_TARGET"
-case "$AGENT_FRAMEWORK" in
+next_steps="$AGENT_FRAMEWORK"
+if [[ "$SANDBOX_MODE" == "true" ]]; then
+  # A sandboxed session is started differently; its steps follow the local-mode ones.
+  next_steps="sandbox"
+fi
+case "$next_steps" in
+  sandbox)
+    ;;
   opencode)
     if [[ "$INFERENCE_BACKEND" == "aitta" ]]; then
       echo "  export AITTA_TOKEN=<your-token>"
@@ -423,4 +539,55 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
   esac
   echo "  3. Read docs/LOCAL-MODE.md, and review .hpc-assistant.json — its limits are the"
   echo "     policy boundary the assistant enforces."
+fi
+
+if [[ "$SANDBOX_MODE" == "true" ]]; then
+  echo ""
+  echo "Sandbox mode — see docs/SANDBOX.md:"
+  OPENCODE_FOR_LOGIN="$(sandbox_opencode_bin)"
+  case "${SANDBOX_BACKEND}" in
+    microsandbox)
+      echo "  4. Install OpenCode (~/.opencode/bin/opencode). Setup stages a copy at"
+      echo "     ~/.local/share/opencode-bin/opencode for MicroSandbox (bind mounts are not executable)."
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "     MicroSandbox on macOS is experimental until smoke-tested."
+      fi
+      ;;
+    axis)
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        echo "  4. Copy OpenCode outside your home directory, which the sandbox cannot read:"
+        echo "       mkdir -p $SANDBOX_OPENCODE_DIR && cp ~/.opencode/bin/opencode $SANDBOX_OPENCODE_DIR/"
+      else
+        echo "  4. Install OpenCode at ~/.opencode/bin/opencode (Linux AXIS policy allows that path)."
+      fi
+      ;;
+  esac
+  if [[ "$INFERENCE_BACKEND" == "anthropic" ]]; then
+    echo "  5. Log in once into the sandbox HOME (guest does not see ~/.config auth):"
+    echo "       HOME=\"$PROJECT_TARGET/.hpc-assistant/home\" $OPENCODE_FOR_LOGIN auth login"
+    if [[ "${SANDBOX_BACKEND}" == "microsandbox" ]]; then
+      echo "     Or each session: export ANTHROPIC_API_KEY  (msb-sandbox passes -e when set)."
+    fi
+  else
+    echo "  5. Put your API key in .hpc-assistant/api-key (opencode.json reads it from there):"
+    echo "       printf 'Key: '; read -rs key; printf '%s' \"\$key\" > .hpc-assistant/api-key; unset key"
+    if [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
+      echo "     Leave the file empty if your endpoint takes no key."
+    fi
+  fi
+  echo ""
+  echo "Each session, from $PROJECT_TARGET (see docs/SANDBOX.md):"
+  echo "  hpc-mcp-sandbox &"
+  case "${SANDBOX_BACKEND}" in
+    microsandbox)
+      if [[ "$INFERENCE_BACKEND" == "anthropic" ]]; then
+        echo "  # if you skipped step 5 auth login: export ANTHROPIC_API_KEY"
+      fi
+      echo "  msb-sandbox"
+      ;;
+    axis)
+      echo "  axis-sandbox"
+      ;;
+  esac
+  echo "  # Stop: kill the pid printed by hpc-mcp-sandbox"
 fi

@@ -68,6 +68,30 @@ whether the local workspace is on a network mount — a case worth knowing about
 such a workspace looks like local disk to a file-search tool while costing the cluster a
 metadata operation per entry.
 
+The audit log must stay inside the project directory, and the bridge does not follow a
+symlink on the way to it. It writes the log from outside any sandbox the agent is in, and
+the project is the agent's to write.
+
+## Serving a sandboxed agent
+
+An agent inside a sandbox cannot start the bridge itself, because the bridge needs the
+user's ssh-agent and `~/.ssh`. For that case the bridge serves MCP over HTTP on 127.0.0.1
+instead of stdio:
+
+```bash
+hpc-mcp --transport http --token-file TOKEN_FILE [--port N] [--port-file PATH]
+```
+
+Every request must carry the token in an `X-HPC-MCP-Token` header, because loopback is
+shared by every process on the machine. It is not sent as `Authorization: Bearer`: a
+sandboxed agent reaches the bridge through the AXIS proxy, which blocks a bearer token in
+a plain-HTTP request as a leaked credential. The listener binds 127.0.0.1 only; there is
+no option to widen it. Host and Origin checks allow `127.0.0.1` (Axis) and
+`host.microsandbox.internal` (MicroSandbox) and refuse other Host headers as DNS
+rebinding. With the default `--port 0` the kernel picks a free port, which is written to
+`--port-file` once the bridge is ready. Axis and MicroSandbox share this host command; see
+[`docs/SANDBOX.md`](../docs/SANDBOX.md).
+
 ## Tools
 
 | Tool | What it does |
@@ -94,6 +118,7 @@ running on a cluster node where the real command is available.
 | `preamble.py` | Renders the declared environment into dispatch and batch scripts. |
 | `transport/` | `SSHTransport` over multiplexed OpenSSH, `LocalTransport` for on-node agents. |
 | `session.py` | The single path every dispatch takes, so no tool can skip a check. |
+| `loopback.py` | HTTP on 127.0.0.1 for a sandboxed agent: the token gate and port publication. |
 | `remote_fs.py` | Bounded filesystem script templates. |
 | `tools/` | The MCP tool surface. |
 

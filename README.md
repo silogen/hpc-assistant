@@ -102,6 +102,12 @@ opencode
 The bridge installs into a virtualenv of its own; re-running the command is how you upgrade
 it. Nothing is installed on the cluster.
 
+With `--sandbox --sandbox-backend axis|microsandbox`, setup prepares the project to run
+OpenCode inside [AXIS](https://github.com/ROCm/axis) or
+[MicroSandbox](https://github.com/microsandbox/microsandbox). There is no OS-based default.
+The bridge runs outside the sandbox and becomes the agent's only route to the cluster.
+See **[docs/SANDBOX.md](docs/SANDBOX.md)**.
+
 ### B. On the login node
 
 For sites that install this repository on a shared path, the Lmod module plus
@@ -255,6 +261,7 @@ for opt-in), and re-run setup.
 | [docs/on-cluster-setup.md](docs/on-cluster-setup.md) | Login-node setup — environment module, wizard, manual — plus stopping services and teardown |
 | [docs/backends.md](docs/backends.md) | Inference backends (Aitta, Anthropic, custom OpenAI-compatible), knowledge-base backends, framework support |
 | [docs/safety.md](docs/safety.md) | Prompt-level rules, the OpenCode permission model, and what it cannot do |
+| [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxing the agent: choose AXIS or MicroSandbox (`--sandbox-backend`) on macOS/Linux |
 | [hpc-mcp/README.md](hpc-mcp/README.md) | The MCP bridge: tool reference and design |
 
 Repository layout:
@@ -295,6 +302,25 @@ Safety is enforced through the system prompt and, on OpenCode, a granular permis
 approval, and whole-tree walks like `du` are gated because every entry visited is a request
 to a shared metadata server. The honest limits of that approach, and the full rule table,
 are in [docs/safety.md](docs/safety.md).
+
+### OS-Level Sandbox (Local Mode)
+
+In local mode the operating system can enforce what the permission list can only ask
+for. Choose a backend explicitly — there is no OS default:
+
+```bash
+hpc-assistant-local-setup --sandbox --sandbox-backend axis|microsandbox …
+```
+
+- **AXIS:** OpenCode under [AXIS](https://github.com/ROCm/axis); macOS denies home and
+  `/Volumes`; Linux uses allowlist policies. Model provider, knowledge-base MCP, and
+  `hpc-mcp` only through the AXIS proxy.
+- **MicroSandbox:** OpenCode under MicroSandbox (`msb`); same host `hpc-mcp` HTTP+token
+  bridge; guest URL `host.microsandbox.internal`. Experimental on macOS until smoke-tested.
+
+The bridge stays outside the sandbox and checks a token, so raw `ssh`/`rsync` to the
+cluster are impossible rather than merely gated. See
+[docs/SANDBOX.md](docs/SANDBOX.md).
 
 ## Configuration
 

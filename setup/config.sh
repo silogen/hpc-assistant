@@ -76,9 +76,9 @@ get_site_config() {
       SITE_SKILLS="profiling energy-profiling lumi-resource-management lumi-slurm-job-management"
       SITE_OPTIONAL_SKILLS="geak-optimization"
       SITE_SLURM_SKILL="lumi-slurm-job-management"
-      # LUMI AI Factory provides a public, regularly-updated MCP server
+      # LUMI AI Factory provides a public, regularly-updated MCP serve
       # over the LUMI Docs and LUMI AI Guide knowledge base.
-      # https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server
+      # https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-serve
       SITE_HAS_REMOTE_MCP="true"
       SITE_REMOTE_MCP_NAME="lumi-aif"
       SITE_REMOTE_MCP_URL="https://lumi-aif-agents.2.rahtiapp.fi/mcp"
@@ -118,7 +118,7 @@ get_site_config() {
 # ── Interactive helpers ────────────────────────────────────────────────────────
 
 read_secret() {
-  local prompt="$1" result="" char
+  local prompt="$1" result="" cha
   printf '%s' "$prompt"
   while IFS= read -rs -n1 char; do
     if [[ -z "$char" ]]; then
@@ -687,7 +687,7 @@ configure_claude_code_project() {
 # the user's own machine, plus a .hpc-assistant.json declaring the remote host,
 # project root and the bounds the assistant honours. See docs/LOCAL-MODE.md.
 
-# Only rsync is supported. git and sshfs were designed and partly implemented but never
+# Only rsync is supported. git and sshfs were designed and partly implemented but neve
 # tested end to end, so they are not offered rather than shipped unverified. Re-adding one
 # means listing it here, restoring its block in templates/hpc-assistant-local.json, adding
 # it to FILE_ACCESS_MODES in hpc-mcp/src/hpc_mcp/config.py, and documenting it in
@@ -888,7 +888,7 @@ for sub in ("status", "diff", "log", "show", "branch", "remote -v", "rev-parse")
     put(f"git {sub} *", "allow")
 
 # The login-node template allows `ls *`, `cat *`, `find *`, and friends. Those
-# globs match `ls /elsewhere`, and a bash allow is what actually ran after
+# globs match `ls /elsewhere`, and a bash allow is what actually ran afte
 # external_directory denied Read. Deny the path-taking forms; listing the cwd
 # has no path argument and cannot leave the project. Subdirectories belong to
 # Glob/Read, which do honour external_directory.
@@ -1027,7 +1027,11 @@ register_hpc_mcp_server() {
   local project_dir="$1" framework="${2:-opencode}" target
   local HPC_MCP_ARGV=()
 
-  resolve_hpc_mcp_command "$project_dir"
+  # A sandboxed agent cannot start the bridge: it runs outside the sandbox and is
+  # registered by URL, with the token read from the project.
+  if [[ "${SANDBOX_MODE:-false}" != "true" ]]; then
+    resolve_hpc_mcp_command "$project_dir"
+  fi
 
   case "$framework" in
     claude-code) target="$project_dir/.mcp.json" ;;
@@ -1039,11 +1043,13 @@ register_hpc_mcp_server() {
     return 1
   fi
 
-  python3 - "$target" "$framework" "${HPC_MCP_ARGV[@]}" <<'PYEOF'
+  python3 - "$target" "$framework" "${SANDBOX_MODE:-false}" "$SANDBOX_MCP_PORT" \
+    "$(sandbox_mcp_url_host)" \
+    ${HPC_MCP_ARGV[@]+"${HPC_MCP_ARGV[@]}"} <<'PYEOF'
 import json, os, sys
 
-path, framework = sys.argv[1], sys.argv[2]
-argv = sys.argv[3:]
+path, framework, sandbox, port, mcp_host = sys.argv[1:6]
+argv = sys.argv[6:]
 
 config = {}
 if os.path.exists(path):
@@ -1059,7 +1065,18 @@ else:
     if not isinstance(servers, dict):
         servers = {}
         config["mcp"] = servers
-    servers["hpc"] = {"type": "local", "command": argv, "enabled": True}
+    if sandbox == "true":
+        servers["hpc"] = {
+            "type": "remote",
+            # Always host loopback in the project file (host OpenCode + Axis).
+            # MicroSandbox guests override via .hpc-assistant/opencode-guest/.
+            "url": f"http://{mcp_host}:{port}/mcp",
+            "headers": {"X-HPC-MCP-Token": "{file:.hpc-assistant/mcp-token}"},
+            "oauth": False,
+            "enabled": True,
+        }
+    else:
+        servers["hpc"] = {"type": "local", "command": argv, "enabled": True}
 
 with open(path, "w") as handle:
     json.dump(config, handle, indent=2)
@@ -1121,6 +1138,361 @@ configure_local_project() {
   fi
 
   mkdir -p "$project_dir/.hpc-assistant"
+
+  if [[ "${SANDBOX_MODE:-false}" == "true" ]]; then
+    prepare_sandbox_project "$project_dir"
+    prepare_sandbox_inference "$project_dir"
+    if grep -q '^## Sandboxed Session$' "$prompt_file" 2>/dev/null; then
+      echo "  Skipping sandbox section in $(basename "$prompt_file") (already present)"
+    else
+      cat "$(sandbox_prompt_template)" >> "$prompt_file"
+      echo "  Appended sandbox section to $(basename "$prompt_file")"
+    fi
+  fi
+}
+
+# ── Sandbox mode (AXIS or MicroSandbox on macOS and Linux/WSL) ────────────────
+# --local --sandbox prepares a project for a chosen sandbox backend. There is no
+# OS-based default: set --sandbox-backend or SANDBOX_BACKEND to axis|microsandbox.
+# Both backends share the host bridge on SANDBOX_MCP_PORT with a session token.
+# See docs/SANDBOX.md.
+#
+#   hpc-mcp --config .hpc-assistant.json --transport http --port $SANDBOX_MCP_PORT \
+#     --token-file .hpc-assistant/mcp-token
+#
+# Project opencode.json always uses http://127.0.0.1:$PORT/mcp (host OpenCode + Axis).
+# MicroSandbox guests cannot reach the host via guest 127.0.0.1; Sandboxfile sets
+# OPENCODE_CONFIG_CONTENT to override mcp.hpc to host.microsandbox.internal. Do not use
+# the OpenCode config-dir variable for that override. No mcp-proxy.
+#
+# SANDBOX_BACKEND is required by hpc-assistant-init when --sandbox is set (CLI flag
+# wins over the env). Never infer it from uname.
+SANDBOX_MCP_PORT=8765
+# macOS AXIS keeps OpenCode outside ~ (Seatbelt deny on home hides everything under it).
+SANDBOX_OPENCODE_DIR_MACOS="/Users/Shared/hpc-sandbox/bin"
+SANDBOX_OPENCODE_DIR="${SANDBOX_OPENCODE_DIR:-$SANDBOX_OPENCODE_DIR_MACOS}"
+SANDBOX_BACKEND="${SANDBOX_BACKEND:-}"
+MICROSANDBOX_MCP_HOST="host.microsandbox.internal"
+
+sandbox_mcp_url_host() {
+  # Project config is always loopback so unsandboxed host OpenCode keeps working.
+  echo "127.0.0.1"
+}
+
+sandbox_prompt_template() {
+  case "${SANDBOX_BACKEND}" in
+    microsandbox) echo "$SETUP_DIR/templates/sandbox-mode-prompt-microsandbox.md" ;;
+    *)            echo "$SETUP_DIR/templates/sandbox-mode-prompt.md" ;;
+  esac
+}
+
+# Host OS tag for AXIS policy templates (macos | linux). Empty on unsupported hosts.
+sandbox_axis_os_tag() {
+  case "$(uname -s)" in
+    Darwin) echo "macos" ;;
+    Linux)  echo "linux" ;;
+    *)      return 1 ;;
+  esac
+}
+
+# OpenCode binary path printed in next steps for the chosen backend.
+sandbox_opencode_bin() {
+  case "${SANDBOX_BACKEND}" in
+    microsandbox)
+      if [[ -x "${MICROSANDBOX_OPENCODE_BIN_DIR:-$HOME/.local/share/opencode-bin}/opencode" ]]; then
+        echo "${MICROSANDBOX_OPENCODE_BIN_DIR:-$HOME/.local/share/opencode-bin}/opencode"
+      else
+        echo "${HOME}/.opencode/bin/opencode"
+      fi
+      ;;
+    axis)
+      case "$(uname -s)" in
+        Darwin) echo "${SANDBOX_OPENCODE_DIR}/opencode" ;;
+        *)      echo "${HOME}/.opencode/bin/opencode" ;;
+      esac
+      ;;
+    *)
+      echo "${HOME}/.opencode/bin/opencode"
+      ;;
+  esac
+}
+
+# AXIS policies differ by host OS and only in the model endpoint within each OS set.
+# A custom endpoint's policy is filled in at setup and written outside the project: the
+# agent can change any file in the project, so a policy there would let it widen its
+# next session.
+SANDBOX_POLICY_DIR="$CONFIG_DIR/sandbox"
+
+sandbox_policy_path() {
+  local project_dir="$1" id os_tag
+  os_tag="$(sandbox_axis_os_tag)" || {
+    echo "ERROR: AXIS policies are available on macOS and Linux/WSL only." >&2
+    return 1
+  }
+  case "${INFERENCE_BACKEND:-anthropic}" in
+    aitta)
+      echo "$SETUP_DIR/templates/axis-opencode-${os_tag}-aitta.yaml"
+      ;;
+    custom-openai)
+      id="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' \
+        "$(cd "$project_dir" && pwd -P)")"
+      echo "$SANDBOX_POLICY_DIR/$(basename "$project_dir")-$id.yaml"
+      ;;
+    *)
+      echo "$SETUP_DIR/templates/axis-opencode-${os_tag}.yaml"
+      ;;
+  esac
+}
+
+sandbox_custom_policy_template() {
+  local os_tag
+  os_tag="$(sandbox_axis_os_tag)" || return 1
+  echo "$SETUP_DIR/templates/axis-opencode-${os_tag}-custom.yaml"
+}
+
+# Prints the host and port of a custom endpoint URL. The host goes into the policy as is,
+# so anything but a plain host name or IP address is refused.
+sandbox_custom_endpoint() {
+  python3 - "$1" <<'PYEOF'
+import re, sys
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+host = url.hostname or ""
+try:
+    port = url.port or {"http": 80, "https": 443}.get(url.scheme)
+except ValueError:
+    port = None
+if not port or not re.fullmatch(r"[A-Za-z0-9.-]+|[0-9A-Fa-f:]+", host):
+    sys.exit(
+        "ERROR: --api-base must be an http:// or https:// URL with a host name or IP "
+        f"address, got: {sys.argv[1]}"
+    )
+print(host, port)
+PYEOF
+}
+
+render_custom_sandbox_policy() {
+  local api_base="$1" dest="$2" endpoint host port template
+  template="$(sandbox_custom_policy_template)" || return 1
+  endpoint="$(sandbox_custom_endpoint "$api_base")" || return 1
+  read -r host port <<<"$endpoint"
+  mkdir -p "$(dirname "$dest")"
+  sed -e "s|{{CUSTOM_HOST}}|$host|" -e "s|{{CUSTOM_PORT}}|$port|" \
+    "$template" >"$dest.partial"
+  if grep -q '{{' "$dest.partial"; then
+    rm -f "$dest.partial"
+    echo "  ERROR: $(basename "$template") still has a placeholder after filling in" >&2
+    return 1
+  fi
+  mv "$dest.partial" "$dest"
+  echo "  Wrote the sandbox policy for $host:$port to $dest"
+}
+
+# AXIS drops API keys from the environment it passes in, so a provider that opencode.json
+# gives a key from a variable reads it from .hpc-assistant/api-key instead. Anthropic's
+# key is kept by `opencode auth login` and needs neither.
+use_sandbox_api_key_file() {
+  local project_dir="$1"
+  if [[ ! -f "$project_dir/.hpc-assistant/api-key" ]]; then
+    (umask 077 && : >"$project_dir/.hpc-assistant/api-key")
+    echo "  Created .hpc-assistant/api-key for your API key"
+  fi
+  python3 - "$project_dir/opencode.json" <<'PYEOF'
+import json, sys
+
+path = sys.argv[1]
+with open(path) as handle:
+    config = json.load(handle)
+changed = False
+for provider in (config.get("provider") or {}).values():
+    options = provider.get("options") or {}
+    if str(options.get("apiKey", "")).startswith("{env:"):
+        options["apiKey"] = "{file:.hpc-assistant/api-key}"
+        changed = True
+if changed:
+    with open(path, "w") as handle:
+        json.dump(config, handle, indent=2)
+        handle.write("\n")
+PYEOF
+}
+
+prepare_sandbox_inference() {
+  local project_dir="$1"
+  case "${INFERENCE_BACKEND:-anthropic}" in
+    aitta)
+      use_sandbox_api_key_file "$project_dir"
+      ;;
+    custom-openai)
+      use_sandbox_api_key_file "$project_dir"
+      # AXIS needs a policy for a custom model host; MicroSandbox uses
+      # --net public,host (via msb-sandbox) instead, so no policy file is written there.
+      if [[ "${SANDBOX_BACKEND}" == "axis" ]]; then
+        render_custom_sandbox_policy "$CUSTOM_API_BASE" "$(sandbox_policy_path "$project_dir")"
+      fi
+      ;;
+  esac
+}
+
+# MicroSandbox virtiofs bind mounts are not executable (guest EACCES even when the
+# host file is +x on ext4). Stage a Linux-native copy under ~/.local/share/opencode-bin
+# and let Sandboxfile patches.copy_file install it into the guest rootfs.
+MICROSANDBOX_OPENCODE_BIN_DIR="${MICROSANDBOX_OPENCODE_BIN_DIR:-$HOME/.local/share/opencode-bin}"
+
+_microsandbox_path_on_windows_mount() {
+  case "$(readlink -f "$1" 2>/dev/null || echo "$1")" in
+    /mnt/[a-zA-Z]/*|/mnt/[a-zA-Z]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_microsandbox_opencode_bin() {
+  local dest_dir="$MICROSANDBOX_OPENCODE_BIN_DIR"
+  local dest="$dest_dir/opencode"
+  local src="" candidate
+
+  if _microsandbox_path_on_windows_mount "$dest_dir"; then
+    echo "  ERROR: OpenCode stage dir is on a Windows mount ($dest_dir)." >&2
+    echo "         Set MICROSANDBOX_OPENCODE_BIN_DIR to a Linux filesystem path" >&2
+    echo "         (for example under /home/\$USER/.local/share)." >&2
+    return 1
+  fi
+
+  for candidate in \
+    "${OPENCODE_BIN:-}" \
+    "$HOME/.opencode/bin/opencode" \
+    "$(command -v opencode 2>/dev/null || true)"; do
+    [[ -n "$candidate" && -f "$candidate" ]] || continue
+    if _microsandbox_path_on_windows_mount "$candidate"; then
+      echo "  Skipping Windows-mounted OpenCode at $candidate"
+      continue
+    fi
+    src="$candidate"
+    break
+  done
+
+  # Last resort: copy from /mnt/c into the Linux stage dir (read is fine; exec mount is not).
+  if [[ -z "$src" ]]; then
+    for candidate in \
+      "${OPENCODE_BIN:-}" \
+      "$HOME/.opencode/bin/opencode" \
+      "$(command -v opencode 2>/dev/null || true)"; do
+      [[ -n "$candidate" && -f "$candidate" ]] || continue
+      src="$candidate"
+      break
+    done
+  fi
+
+  if [[ -z "$src" ]]; then
+    echo "  ERROR: OpenCode binary not found. Install OpenCode, then re-run" >&2
+    echo "         hpc-assistant-local-setup --sandbox --sandbox-backend microsandbox" >&2
+    echo "         (expect ~/.opencode/bin/opencode)." >&2
+    return 1
+  fi
+
+  mkdir -p "$dest_dir"
+  if [[ -f "$dest" ]] && cmp -s "$src" "$dest" 2>/dev/null; then
+    chmod +x "$dest"
+    echo "  OpenCode guest binary ready at $dest"
+    return 0
+  fi
+  cp -f "$src" "$dest"
+  chmod +x "$dest"
+  if [[ ! -x "$dest" ]]; then
+    echo "  ERROR: could not chmod +x $dest" >&2
+    return 1
+  fi
+  echo "  Staged OpenCode for MicroSandbox at $dest (from $src)"
+}
+
+write_microsandbox_sandboxfile() {
+  local project_dir="$1" dest="$1/Sandboxfile"
+  if [[ -f "$dest" && "${FORCE_CONFIG_OVERWRITE:-false}" != "true" ]]; then
+    echo "  Skipping Sandboxfile (already exists; use --force to overwrite)"
+    return 0
+  fi
+  cp "$SETUP_DIR/templates/microsandbox-Sandboxfile" "$dest"
+  echo "  Wrote Sandboxfile"
+}
+
+# Reference copy of the guest mcp.hpc override (Sandboxfile ships the same JSON in
+# OPENCODE_CONFIG_CONTENT). Do not point OPENCODE_CONFIG_DIR here — that made OpenCode
+# resolve `{file:.hpc-assistant/mcp-token}` under opencode-guest/ (ENOENT → TUI 500) and
+# still left project opencode.json's 127.0.0.1 as the hpc URL.
+write_microsandbox_guest_opencode_overlay() {
+  local project_dir="$1"
+  local dest_dir="$project_dir/.hpc-assistant/opencode-guest"
+  local dest="$dest_dir/opencode.json"
+  mkdir -p "$dest_dir"
+  if [[ -f "$dest" && "${FORCE_CONFIG_OVERWRITE:-false}" != "true" ]]; then
+    echo "  Skipping .hpc-assistant/opencode-guest/opencode.json (already exists; use --force to overwrite)"
+    return 0
+  fi
+  python3 - "$dest" "$SANDBOX_MCP_PORT" "$MICROSANDBOX_MCP_HOST" <<'PYEOF'
+import json, sys
+
+dest, port, host = sys.argv[1:4]
+config = {
+    "mcp": {
+        "hpc": {
+            "type": "remote",
+            "url": f"http://{host}:{port}/mcp",
+            # Absolute path matches Sandboxfile OPENCODE_CONFIG_CONTENT (HOME is
+            # .hpc-assistant/home inside the guest, so relative refs break).
+            "headers": {
+                "X-HPC-MCP-Token": "{file:/workspace/.hpc-assistant/mcp-token}"
+            },
+            "oauth": False,
+            "enabled": True,
+        }
+    }
+}
+with open(dest, "w", encoding="utf-8") as handle:
+    json.dump(config, handle, indent=2)
+    handle.write("\n")
+PYEOF
+  echo "  Wrote .hpc-assistant/opencode-guest/opencode.json ($MICROSANDBOX_MCP_HOST; runtime uses OPENCODE_CONFIG_CONTENT)"
+}
+
+# The project carries what a session needs: the token the bridge checks on every request,
+# and a home for OpenCode (its login, sessions and caches) with your git name and email.
+# The folder stays out of git because the login holds your API key; sync-to-remote.sh
+# already leaves it out. On MicroSandbox, also write Sandboxfile + guest MCP overlay.
+prepare_sandbox_project() {
+  local state_dir="$1/.hpc-assistant"
+  local sandbox_home="$state_dir/home" key value
+
+  mkdir -p "$sandbox_home"
+  chmod 700 "$sandbox_home"
+  if [[ ! -s "$state_dir/mcp-token" ]]; then
+    (umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(32))' >"$state_dir/mcp-token")
+    echo "  Wrote .hpc-assistant/mcp-token"
+  fi
+  if [[ ! -f "$state_dir/.gitignore" ]]; then
+    printf '*\n' >"$state_dir/.gitignore"
+  fi
+  if [[ ! -f "$sandbox_home/.gitconfig" ]] && command -v git >/dev/null 2>&1; then
+    for key in user.name user.email; do
+      value="$(git config --global --get "$key" 2>/dev/null || true)"
+      if [[ -n "$value" ]]; then
+        git config --file "$sandbox_home/.gitconfig" "$key" "$value"
+      fi
+    done
+  fi
+  echo "  Prepared .hpc-assistant/home as OpenCode's home inside the sandbox"
+  # Only the chosen backend's artifacts are written. On --force backend switch the
+  # other backend's files (AXIS policies / Sandboxfile) are left in place.
+  if [[ "${SANDBOX_BACKEND}" == "microsandbox" ]]; then
+    ensure_microsandbox_opencode_bin || return 1
+    write_microsandbox_sandboxfile "$1"
+    write_microsandbox_guest_opencode_overlay "$1"
+  elif [[ "${SANDBOX_BACKEND}" == "axis" ]]; then
+    # Record the policy path so axis-sandbox can find it without re-deriving OS/inference.
+    local policy
+    policy="$(sandbox_policy_path "$1")" || return 1
+    printf '%s\n' "$policy" >"$state_dir/axis-policy"
+    echo "  Wrote .hpc-assistant/axis-policy → $policy"
+  fi
 }
 
 save_module_init_config() {
@@ -1241,7 +1613,7 @@ start_inference_proxy() {
     $CONTAINER_RT instance stop aitta-proxy 2>/dev/null || true
   fi
 
-  # LiteLLM routes by provider prefix. Use `hosted_vllm/` (not `openai/`) for
+  # LiteLLM routes by provider prefix. Use `hosted_vllm/` (not `openai/`) fo
   # OpenAI-compatible backends, for two reasons:
   #   1. The `openai` provider routes Anthropic /v1/messages through the OpenAI
   #      Responses API (/responses), which such backends rarely implement;

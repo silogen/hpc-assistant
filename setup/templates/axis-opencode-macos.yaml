@@ -1,0 +1,70 @@
+# AXIS policy for a sandboxed HPC Assistant session: OpenCode on macOS.
+#
+# The agent can read and write the project and temp directories, nothing in your home
+# directory, and nothing on /Volumes. Its only network is the endpoints below, all reached
+# through the AXIS proxy. The hpc-mcp bridge runs outside the sandbox on host loopback
+# (`hpc-mcp --transport http --port 8765 --token-file …`), shared with MicroSandbox on WSL
+# (guest URL host differs). That bridge is the agent's only way to the cluster. System
+# directories programs need (/usr, /System, /opt/homebrew, ...) stay readable.
+#
+# This is the policy for Anthropic, local mode's default model provider. The policies for
+# the other backends differ only in the model entry: axis-opencode-macos-aitta.yaml for
+# Aitta, and axis-opencode-macos-custom.yaml, a template for an endpoint of your own.
+# `hpc-assistant-local-setup --sandbox` prepares a project for them; docs/SANDBOX.md describes
+# the setup and why it looks the way it does.
+#
+# AXIS on macOS reads everything that is not denied, and a deny on a directory also hides
+# what is under it. So "nothing outside the project" is written as "deny all of ~", which
+# works only when everything the session needs lives outside ~:
+#   - the project, e.g. /Users/Shared/hpc-sandbox/<project>;
+#   - the OpenCode binary, e.g. /Users/Shared/hpc-sandbox/bin/opencode;
+#   - OpenCode's own state, by starting it with HOME=<project>/.hpc-assistant/home.
+#
+# From the project directory:
+#   axis run --policy <this file> -- /usr/bin/env HOME="$PWD/.hpc-assistant/home" \
+#     GIT_CONFIG_NOSYSTEM=1 /Users/Shared/hpc-sandbox/bin/opencode
+# GIT_CONFIG_NOSYSTEM drops macOS's system git config, which hands credentials to the
+# Keychain.
+version: 1
+name: hpc-assistant-opencode
+
+filesystem:
+  read_write:
+    - "{workspace}"
+    - "{tmpdir}"
+  deny:
+    - "~"
+    - "/Volumes"
+    # You run this script outside the sandbox, so the agent must not change it. A deny
+    # also blocks reading it, which the agent does not need.
+    - "{workspace}/sync-to-remote.sh"
+
+process:
+  # The macOS backend enforces no resource limits; zero says so instead of implying one.
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+  # Only AXIS's short list of macOS system services, so no clipboard or Keychain. Other
+  # processes stay visible. AXIS 0.4.0 rejects this setting.
+  restrict_system_services: true
+
+network:
+  mode: proxy
+  policies:
+    # The model provider. This entry is the only difference between the backends' policies.
+    - name: model
+      endpoints:
+        - host: "api.anthropic.com"
+          port: 443
+    # The hpc-mcp bridge on host loopback. The proxy forwards to it; the sandbox cannot
+    # connect to it, or to any other local port, directly. The port matches the hpc
+    # entry that --sandbox writes into opencode.json.
+    - name: hpc-mcp
+      endpoints:
+        - host: "127.0.0.1"
+          port: 8765
+    # The LUMI AI Factory knowledge-base MCP server.
+    - name: knowledge-base
+      endpoints:
+        - host: "lumi-aif-agents.2.rahtiapp.fi"
+          port: 443

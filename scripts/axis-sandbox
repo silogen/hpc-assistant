@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+#
+# Launch OpenCode inside AXIS from the project directory (Linux/WSL and macOS).
+# On Linux MXC proxy mode, AXIS injects HTTP(S)_PROXY without a loopback NO_PROXY, so
+# OpenCode's CLI cannot health-check its own background server and hangs on
+# "Starting background server..." or reports the managed service port in use.
+# This helper sets a *port-scoped* NO_PROXY for the OpenCode service port only —
+# leave 8765 off NO_PROXY so the hpc-mcp bridge still goes through the AXIS proxy.
+# See docs/SANDBOX.md and the AxisOpenCode sandbox notes (restart_syscall / NO_PROXY).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: axis-sandbox [-C DIR] [--policy PATH] [--clean] [--dry-run] [--] [command...]
+
+  -C DIR         Project directory (default: cwd)
+  --policy PATH  AXIS policy YAML (default: .hpc-assistant/axis-policy, or
+                 AXIS_POLICY / the path printed by setup)
+  --clean        Stop leftover OpenCode serve / AXIS PTY / bridge listeners, then exit
+  --dry-run      Print the axis command and exit
+  -h, --help     Show this help
+
+Default command: OpenCode with HOME=<project>/.hpc-assistant/home.
+EOF
+}
+
+PROJECT_DIR="$PWD"
+POLICY=""
+DRY_RUN=false
+CLEAN=false
+PASSTHRU=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C) PROJECT_DIR="$2"; shift 2 ;;
+    --policy) POLICY="$2"; shift 2 ;;
+    --clean) CLEAN=true; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; PASSTHRU+=("$@"); break ;;
+    *) PASSTHRU+=("$1"); shift ;;
+  esac
+done
+
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+STATE_DIR="$PROJECT_DIR/.hpc-assistant"
+SANDBOX_HOME="$STATE_DIR/home"
+POLICY_FILE="${POLICY:-${AXIS_POLICY:-}}"
+if [[ -z "$POLICY_FILE" && -f "$STATE_DIR/axis-policy" ]]; then
+  POLICY_FILE="$(tr -d '\r\n' <"$STATE_DIR/axis-policy")"
+fi
+
+clean_leftovers() {
+  # Ctrl-C of a hung axis run often leaves the parent gone while bwrap / opencode serve
+  # and the host bridge keep the ports. Match each command line (AxisOpenCode notes).
+  echo "axis-sandbox: stopping leftover sandbox/OpenCode/bridge processes (best-effort)" >&2
+  pkill -f 'opencode serve' 2>/dev/null || true
+  pkill -f 'axis __axis-pty-bridge' 2>/dev/null || true
+  pkill -f 'lxc-exec --experimental' 2>/dev/null || true
+  # Host bridge on 8765 (or HPC_MCP_PORT).
+  local port="${HPC_MCP_PORT:-8765}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$port" <<'PY' 2>/dev/null || true
+import os, signal, sys
+port = int(sys.argv[1])
+try:
+    import psutil  # optional
+except ImportError:
+    psutil = None
+if psutil:
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        cmd = " ".join(proc.info.get("cmdline") or [])
+        if "hpc-mcp" in cmd and str(port) in cmd:
+            try:
+                os.kill(proc.info["pid"], signal.SIGTERM)
+            except OSError:
+                pass
+PY
+  fi
+  # Portable hint when pkill is not enough:
+  echo "  If a port is still busy:" >&2
+  echo "    ss -ltnp | grep -E ':(8765|49374)\\b'   # or: lsof -iTCP -sTCP:LISTEN" >&2
+  echo "    kill <pid>" >&2
+  echo "  OpenCode managed port (default 49374): opencode service set port <free>" >&2
+}
+
+if [[ "$CLEAN" == "true" ]]; then
+  clean_leftovers
+  exit 0
+fi
+
+if [[ -z "$POLICY_FILE" || ! -f "$POLICY_FILE" ]]; then
+  echo "axis-sandbox: missing AXIS policy." >&2
+  echo "  Pass --policy PATH, set AXIS_POLICY, or re-run" >&2
+  echo "  hpc-assistant-local-setup --sandbox --sandbox-backend axis" >&2
+  exit 1
+fi
+if ! command -v axis >/dev/null 2>&1 && [[ ! -x "${HOME}/.local/bin/axis" ]]; then
+  echo "axis-sandbox: axis not on PATH (install https://github.com/ROCm/axis)." >&2
+  exit 1
+fi
+AXIS_BIN="$(command -v axis 2>/dev/null || true)"
+if [[ -z "$AXIS_BIN" && -x "${HOME}/.local/bin/axis" ]]; then
+  AXIS_BIN="${HOME}/.local/bin/axis"
+fi
+
+# OpenCode managed-service port under the sandbox HOME (default 49374).
+OPENCODE_SERVICE_PORT=49374
+SERVICE_JSON="$SANDBOX_HOME/.config/opencode/service.json"
+if [[ -f "$SERVICE_JSON" ]] && command -v python3 >/dev/null 2>&1; then
+  OPENCODE_SERVICE_PORT="$(python3 - "$SERVICE_JSON" <<'PY'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(int(data.get("port") or 49374))
+except Exception:
+    print(49374)
+PY
+)"
+fi
+# Port-scoped only: do not put 8765 here or the hpc bridge bypasses the AXIS proxy.
+NO_PROXY_VAL="127.0.0.1:${OPENCODE_SERVICE_PORT},localhost:${OPENCODE_SERVICE_PORT}"
+
+if [[ ${#PASSTHRU[@]} -eq 0 ]]; then
+  OPENCODE_BIN="${OPENCODE_BIN:-}"
+  if [[ -z "$OPENCODE_BIN" ]]; then
+    case "$(uname -s)" in
+      Darwin) OPENCODE_BIN="${SANDBOX_OPENCODE_DIR:-/Users/Shared/hpc-sandbox/bin}/opencode" ;;
+      *)      OPENCODE_BIN="${HOME}/.opencode/bin/opencode" ;;
+    esac
+  fi
+  if [[ ! -x "$OPENCODE_BIN" ]]; then
+    echo "axis-sandbox: OpenCode not executable at $OPENCODE_BIN" >&2
+    exit 1
+  fi
+  PASSTHRU=(
+    /usr/bin/env
+    "HOME=$SANDBOX_HOME"
+    GIT_CONFIG_NOSYSTEM=1
+    "NO_PROXY=$NO_PROXY_VAL"
+    "no_proxy=$NO_PROXY_VAL"
+    "$OPENCODE_BIN"
+  )
+else
+  # Caller-supplied command: still inject NO_PROXY for Linux MXC unless already set.
+  if [[ "$(uname -s)" == "Linux" && -z "${NO_PROXY:-}" && -z "${no_proxy:-}" ]]; then
+    export NO_PROXY="$NO_PROXY_VAL" no_proxy="$NO_PROXY_VAL"
+  fi
+fi
+
+cd "$PROJECT_DIR"
+CMD=("$AXIS_BIN" run --policy "$POLICY_FILE" -- "${PASSTHRU[@]}")
+if [[ "$DRY_RUN" == "true" ]]; then
+  printf '%q ' "${CMD[@]}"
+  printf '\n'
+  exit 0
+fi
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  echo "axis-sandbox: NO_PROXY=$NO_PROXY_VAL (OpenCode service only; 8765 stays proxied)" >&2
+  echo "axis-sandbox: audit.bypass_evidence warning from axis is expected on rootless MXC." >&2
+fi
+exec "${CMD[@]}"

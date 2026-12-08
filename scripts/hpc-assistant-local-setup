@@ -50,6 +50,13 @@ Every other option is passed through to `hpc-assistant-init --local`, including:
   -f, --force              Overwrite existing project config files
   --with-skill NAME        Opt in to an optional skill (repeatable), e.g. geak-optimization
   --no-optional-skills     Do not install optional skills (overrides a saved list)
+  --sandbox                Prepare the project for a sandbox backend (OpenCode).
+                           Requires --sandbox-backend or SANDBOX_BACKEND
+                           (axis|microsandbox). No OS default. AXIS on macOS needs
+                           the project outside your home directory. See
+                           docs/SANDBOX.md.
+  --sandbox-backend NAME   axis or microsandbox (required with --sandbox unless
+                           SANDBOX_BACKEND is set; CLI wins over env).
 Run `hpc-assistant-init --help` for the full list.
 
 Environment:
@@ -59,6 +66,7 @@ Environment:
   HPC_ASSISTANT_PIP_ARGS  Extra arguments for the install, for networks that need a
                           proxy, an internal index, or a specific CA bundle, e.g.
                           '--index-url https://your.index/simple'
+  SANDBOX_BACKEND         axis|microsandbox when --sandbox-backend is omitted
 
 Examples:
   # In a local clone of your project:
@@ -126,11 +134,11 @@ while [[ $# -gt 0 ]]; do
       INIT_ARGS+=("$1" "$2")
       shift 2
       ;;
-    --remote-host|--remote-root|--account|--file-access|--sshfs-mountpoint|--partition|--framework|--inference|--api-base|--model|--sif-path|--site|--with-skill)
+    --remote-host|--remote-root|--account|--file-access|--sshfs-mountpoint|--partition|--framework|--inference|--api-base|--model|--sif-path|--site|--with-skill|--sandbox-backend)
       INIT_ARGS+=("$1" "$2")
       shift 2
       ;;
-    -f|--force|--no-save-config|--no-optional-skills)
+    -f|--force|--no-save-config|--no-optional-skills|--sandbox)
       INIT_ARGS+=("$1")
       shift
       ;;
@@ -157,10 +165,12 @@ if [[ "$UNINSTALL" == "true" ]]; then
   else
     echo "  Nothing to remove at $VENV_DIR"
   fi
-  if [[ -L "$LINK_DIR/hpc-mcp" ]]; then
-    rm -f "$LINK_DIR/hpc-mcp"
-    echo "  Removed $LINK_DIR/hpc-mcp"
-  fi
+  for name in hpc-mcp hpc-mcp-sandbox msb-sandbox axis-sandbox; do
+    if [[ -L "$LINK_DIR/$name" || -f "$LINK_DIR/$name" ]]; then
+      rm -f "$LINK_DIR/$name"
+      echo "  Removed $LINK_DIR/$name"
+    fi
+  done
   echo ""
   echo "Project files are left as they are. To remove local mode from a project:"
   echo "  rm .hpc-assistant.json           # the connection and its limits"
@@ -316,6 +326,29 @@ if [[ ! -x "$HPC_MCP_BIN" ]]; then
   exit 1
 fi
 echo "  Installed      : $HPC_MCP_BIN"
+
+# A sandboxed agent reaches the bridge over HTTP, which older installs cannot serve.
+case " ${INIT_ARGS[*]-} " in
+  *" --sandbox "*)
+    BRIDGE_HELP="$("$HPC_MCP_BIN" --help 2>/dev/null || true)"
+    if [[ "$BRIDGE_HELP" != *"--transport"* ]]; then
+      echo "  ERROR: the installed bridge has no --transport http, which --sandbox needs." >&2
+      echo "         Re-run with --reinstall." >&2
+      exit 1
+    fi
+    # Session helpers, copied next to hpc-mcp so hpc-mcp-sandbox finds this venv's bridge
+    # and linked onto PATH. Install both: the user chooses axis|microsandbox explicitly
+    # (including experimental MicroSandbox on macOS). The hpc-mcp link stays opt-in (--link).
+    SANDBOX_HELPERS=(hpc-mcp-sandbox msb-sandbox axis-sandbox)
+    mkdir -p "$VENV_DIR/bin" "$LINK_DIR"
+    for helper in "${SANDBOX_HELPERS[@]}"; do
+      cp "$HPC_ASSISTANT_ROOT/scripts/$helper" "$VENV_DIR/bin/$helper"
+      chmod 755 "$VENV_DIR/bin/$helper"
+      ln -sf "$VENV_DIR/bin/$helper" "$LINK_DIR/$helper"
+      echo "  Installed      : $VENV_DIR/bin/$helper"
+    done
+    ;;
+esac
 
 if [[ "$DO_LINK" == "true" ]]; then
   mkdir -p "$LINK_DIR"

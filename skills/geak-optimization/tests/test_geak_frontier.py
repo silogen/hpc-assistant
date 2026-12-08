@@ -33,7 +33,8 @@ class GeakJobTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        root = Path(self.tmp.name)
+        # geak_job.py records resolved paths, and on macOS the temp dir is behind a symlink.
+        root = Path(self.tmp.name).resolve()
         self.fake = root / "fake"
         self.fake.mkdir()
         for name, body in FAKES.items():

@@ -224,6 +224,11 @@ def load_config(path: Path | None = None) -> Config:
         )
     if any(c.isspace() for c in host):
         raise ConfigError(f"remote.host must not contain whitespace, got {host!r}.")
+    if host.startswith("-"):
+        raise ConfigError(
+            f"remote.host must be an SSH host alias, got {host!r}: a leading '-' would "
+            f"reach ssh as an option rather than as the host to connect to."
+        )
 
     project_root = str(_require(remote_raw, "project_root", "remote"))
     # Checked before absoluteness, because "$SCRATCH/work" is both unexpanded and
@@ -366,6 +371,17 @@ def load_config(path: Path | None = None) -> Config:
 
     audit_raw = data.get("audit") or {}
     audit_log = str(audit_raw.get("log") or ".hpc-assistant/audit.log")
+    # The bridge writes this file on the local machine, outside any sandbox the agent runs
+    # in, while the config naming it sits in the agent's working copy. A log path that can
+    # leave the project would let that config append to any file the user can write.
+    audit_target = Path(os.path.normpath(config_path.parent / audit_log))
+    if audit_target == config_path.parent or not audit_target.is_relative_to(
+        config_path.parent
+    ):
+        raise ConfigError(
+            f"audit.log must be a file inside the project directory "
+            f"({config_path.parent}), got {audit_log!r}."
+        )
 
     login_commands = _string_tuple(
         data.get("login_commands"), where="login_commands", pattern=_COMMAND_NAME

@@ -155,6 +155,11 @@ class SSHTransport:
                 f"Refusing host {host!r}: use an alias defined in ~/.ssh/config so that "
                 f"connection and authentication settings stay under your control."
             )
+        if host.startswith("-"):
+            raise TransportError(
+                f"Refusing host {host!r}: a leading '-' would reach ssh as an option "
+                f"rather than as the host to connect to."
+            )
         self.host = host
         self.control_persist = control_persist
         self.connect_timeout = connect_timeout

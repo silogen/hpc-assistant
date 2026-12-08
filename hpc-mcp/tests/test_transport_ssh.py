@@ -244,6 +244,13 @@ class TestHostHandling:
             SSHTransport("me@lumi.csc.fi")
         assert "~/.ssh/config" in str(caught.value)
 
+    def test_a_target_that_ssh_would_read_as_an_option_is_refused(self):
+        # `-F/path` would make ssh load a config file of someone else's choosing, and a
+        # ProxyCommand in it runs on this machine.
+        with pytest.raises(TransportError) as caught:
+            SSHTransport("-F/tmp/evil_config")
+        assert "option" in str(caught.value)
+
     def test_an_alias_is_accepted(self):
         assert SSHTransport("lumi").host == "lumi"
 

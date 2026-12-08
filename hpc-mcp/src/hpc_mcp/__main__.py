@@ -56,7 +56,52 @@ def build_parser() -> argparse.ArgumentParser:
             "report — then exit without serving."
         ),
     )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help=(
+            "stdio: the agent starts the bridge and talks to it over a pipe (the "
+            "default). http: serve on 127.0.0.1 for an agent in a sandbox that cannot "
+            "reach the cluster itself; requires --token-file."
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        metavar="N",
+        help="http only: port on 127.0.0.1. Default: any free port, see --port-file.",
+    )
+    parser.add_argument(
+        "--port-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="http only: write the port here once the bridge is ready for connections.",
+    )
+    parser.add_argument(
+        "--token-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="http only: file holding the token every request must carry in X-HPC-MCP-Token.",
+    )
     return parser
+
+
+def validate_transport_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.transport == "http":
+        if args.token_file is None:
+            parser.error(
+                "--transport http requires --token-file: loopback is shared by every "
+                "process on this machine, so an unauthenticated endpoint is anyone's "
+                "way onto the cluster."
+            )
+        if not 0 <= args.port <= 65535:
+            parser.error(f"--port must be between 0 and 65535, got {args.port}.")
+    elif args.port or args.port_file is not None or args.token_file is not None:
+        parser.error("--port, --port-file and --token-file only apply to --transport http.")
 
 
 async def _check(config_path: Path | None, placement: str) -> int:
@@ -125,11 +170,21 @@ async def _check(config_path: Path | None, placement: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     try:
         if args.check:
             return asyncio.run(_check(args.config, args.placement))
+
+        validate_transport_args(parser, args)
+        token = None
+        if args.transport == "http":
+            from .loopback import read_token
+
+            # Before anything slow, so a launcher waiting on --port-file hears about a bad
+            # token at once instead of after an SSH round trip.
+            token = read_token(args.token_file)
 
         # Imported here so that --check does not pay for loading the MCP machinery.
         from .server import build_server
@@ -148,7 +203,12 @@ def main(argv: list[str] | None = None) -> int:
         except (HpcMcpError, OSError) as exc:
             print(f"hpc-mcp: could not resolve the project root yet: {exc}", file=sys.stderr)
 
-        server.run("stdio")
+        if token is not None:
+            from .loopback import serve
+
+            serve(server, token=token, port=args.port, port_file=args.port_file)
+        else:
+            server.run("stdio")
         return 0
     except HpcMcpError as exc:
         print(f"hpc-mcp: {exc}", file=sys.stderr)

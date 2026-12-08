@@ -297,6 +297,12 @@ done
 """
 
 
+linux_only = unittest.skipUnless(
+    sys.platform.startswith("linux"),
+    "cap-run.sbatch needs bash 4.4 or newer; macOS /bin/bash is 3.2",
+)
+
+
 class TemplateTests(unittest.TestCase):
     def test_bash_syntax(self):
         p = subprocess.run(["bash", "-n", str(SKILL / "templates/cap-run.sbatch")], capture_output=True, text=True)
@@ -329,6 +335,7 @@ class TemplateTests(unittest.TestCase):
         return subprocess.run(["bash", str(SKILL / "templates/cap-run.sbatch"), *app],
                               env=env, capture_output=True, text=True, timeout=120)
 
+    @linux_only
     def test_end_to_end_with_fake_node(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")
@@ -350,6 +357,7 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(float(row["fom"]), 12.5)
             self.assertEqual(row["energy_source"], "pm_counters")
 
+    @linux_only
     def test_strict_mismatch_aborts_before_app(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")
@@ -362,6 +370,7 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(status["verify_pre"], "4")
             self.assertEqual(status["application_exit"], "not_run")
 
+    @linux_only
     def test_app_failure_propagates(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")
@@ -369,6 +378,7 @@ class TemplateTests(unittest.TestCase):
             p = self.run_template(d, sysfs, self.admin("500-1700", 560, "default"), ["bash", "-c", "exit 7"])
             self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
 
+    @linux_only
     def test_power_cap_from_header_labels_run(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")
@@ -379,6 +389,7 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(env["power_cap_w"], "200")
             self.assertIn("GPU_POWER_CAP=200", env["admin_comment"])
 
+    @linux_only
     def test_runtime_frequency_loop(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")
@@ -414,6 +425,7 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
             self.assertFalse(os.path.exists(marker))
 
+    @linux_only
     def test_missing_admin_comment_falls_back_to_variables(self):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "node")

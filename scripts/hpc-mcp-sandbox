@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Copyright Advanced Micro Devices, Inc.
+#
+# SPDX-License-Identifier: MIT
+#
+# Start the shared host hpc-mcp HTTP bridge for a sandboxed session (Axis or MicroSandbox).
+# Run from the project directory (or pass -C DIR). Defaults: port 8765, config and token
+# under .hpc-assistant*. See docs/SANDBOX.md.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: hpc-mcp-sandbox [-C DIR] [--port N] [--foreground] [--] [extra hpc-mcp args]
+
+Start hpc-mcp --transport http against this project's token and config.
+
+  -C DIR         Project directory (default: current directory)
+  --port N       Listen port (default: 8765)
+  --foreground   Do not background the process
+  -h, --help     Show this help
+
+Looks for hpc-mcp in HPC_MCP_COMMAND, then next to this script (the venv that setup
+installed it into), then ~/.local/share/hpc-assistant/venv/bin/hpc-mcp, then PATH.
+EOF
+}
+
+PROJECT_DIR="$PWD"
+PORT=8765
+FOREGROUND=false
+EXTRA=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C)
+      PROJECT_DIR="$2"
+      shift 2
+      ;;
+    --port)
+      PORT="$2"
+      shift 2
+      ;;
+    --foreground)
+      FOREGROUND=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA+=("$@")
+      break
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      EXTRA+=("$1")
+      shift
+      ;;
+  esac
+done
+
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+CONFIG="$PROJECT_DIR/.hpc-assistant.json"
+TOKEN="$PROJECT_DIR/.hpc-assistant/mcp-token"
+
+if [[ ! -f "$CONFIG" ]]; then
+  echo "hpc-mcp-sandbox: missing $CONFIG (run hpc-assistant-local-setup --sandbox --sandbox-backend … first)" >&2
+  exit 1
+fi
+if [[ ! -s "$TOKEN" ]]; then
+  echo "hpc-mcp-sandbox: missing $TOKEN (run hpc-assistant-local-setup --sandbox --sandbox-backend … first)" >&2
+  exit 1
+fi
+
+resolve_hpc_mcp() {
+  if [[ -n "${HPC_MCP_COMMAND:-}" && -x "${HPC_MCP_COMMAND}" ]]; then
+    echo "$HPC_MCP_COMMAND"
+    return
+  fi
+  # Setup copies this script next to hpc-mcp in the venv it installed, and links it onto
+  # PATH. Follow the link so a custom --venv, or an older default install, never wins.
+  local self="${BASH_SOURCE[0]}" target
+  while [[ -L "$self" ]]; do
+    target="$(readlink "$self")"
+    case "$target" in
+      /*) self="$target" ;;
+      *) self="$(dirname "$self")/$target" ;;
+    esac
+  done
+  local candidate
+  candidate="$(cd "$(dirname "$self")" && pwd)/hpc-mcp"
+  if [[ -x "$candidate" ]]; then
+    echo "$candidate"
+    return
+  fi
+  candidate="${XDG_DATA_HOME:-$HOME/.local/share}/hpc-assistant/venv/bin/hpc-mcp"
+  if [[ -x "$candidate" ]]; then
+    echo "$candidate"
+    return
+  fi
+  if command -v hpc-mcp >/dev/null 2>&1; then
+    command -v hpc-mcp
+    return
+  fi
+  echo "hpc-mcp-sandbox: hpc-mcp not found. Install with hpc-assistant-local-setup." >&2
+  exit 1
+}
+
+HPC_MCP="$(resolve_hpc_mcp)"
+CMD=(
+  "$HPC_MCP"
+  --config "$CONFIG"
+  --transport http
+  --port "$PORT"
+  --token-file "$TOKEN"
+  ${EXTRA[@]+"${EXTRA[@]}"}
+)
+
+# Fail early if a previous bridge still holds the port (common after a failed axis/msb
+# launch left `hpc-mcp-sandbox &` running).
+if command -v python3 >/dev/null 2>&1; then
+  if ! python3 - "$PORT" <<'PY'
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("127.0.0.1", port))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+  then
+    echo "hpc-mcp-sandbox: port $PORT is already in use on 127.0.0.1." >&2
+    echo "  Stop the old bridge (setup prints its pid), e.g.:" >&2
+    echo "    ss -ltnp | grep ':$PORT'   # or: lsof -iTCP:$PORT -sTCP:LISTEN" >&2
+    echo "    kill <pid>" >&2
+    exit 1
+  fi
+fi
+
+cd "$PROJECT_DIR"
+if [[ "$FOREGROUND" == "true" ]]; then
+  exec "${CMD[@]}"
+fi
+
+"${CMD[@]}" &
+BRIDGE_PID=$!
+# Brief settle: if the process dies immediately, do not claim the port is ours.
+sleep 0.2
+if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+  wait "$BRIDGE_PID" 2>/dev/null || true
+  echo "hpc-mcp-sandbox: bridge exited immediately (pid $BRIDGE_PID)." >&2
+  exit 1
+fi
+echo "hpc-mcp-sandbox: bridge pid $BRIDGE_PID on http://127.0.0.1:${PORT}/mcp"
+echo "hpc-mcp-sandbox: stop with: kill $BRIDGE_PID"

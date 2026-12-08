@@ -1,0 +1,56 @@
+# MicroSandbox guest for a sandboxed HPC Assistant session (WSL / Linux).
+# Written by `hpc-assistant-local-setup --sandbox`. Paths resolve relative to this file.
+#
+# Launch: msb run --file Sandboxfile -- opencode
+# (--conf is an alias on some msb builds). Or: msb-sandbox
+#
+# OpenCode is copied into the guest rootfs (patches.copy_file), not bind-mounted.
+# virtiofs mounts are not executable (EACCES even with +x on Linux hosts). Setup
+# stages a Linux-native binary at ~/.local/share/opencode-bin/opencode (chmod +x).
+#
+# mcp.hpc: project opencode.json keeps http://127.0.0.1:8765/mcp for host OpenCode.
+# The guest overrides it via OPENCODE_CONFIG_CONTENT. Do not use OpenCode's config-dir
+# variable for this: OpenCode resolves `{file:…}` references under that directory
+# (→ opencode-guest/.hpc-assistant/mcp-token ENOENT → TUI UnexpectedStatus 500), and
+# the project's mcp URL would still win for 127.0.0.1.
+#
+# Do not put project-only keys here (name, description, sandboxes, volumes, layers,
+# depends_on). Lifecycle flags (--tty / --replace / --name) are CLI-only; msb-sandbox
+# adds --net public,host for host.microsandbox.internal. See docs/SANDBOX.md.
+#
+# Anthropic: do not put ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}" here — msb rejects the
+# file when unset. msb-sandbox passes -e when the host has the key. Otherwise, once on
+# the host: HOME="$PWD/.hpc-assistant/home" opencode auth login (guest HOME is that dir;
+# OPENCODE_CONFIG_CONTENT only overrides mcp.hpc and does not clear provider auth).
+image: ubuntu
+cpus: 2
+memory: 2G
+workdir: /workspace
+
+network: public
+
+mounts:
+  - "./:/workspace:rw"
+  - "/etc/ssl/certs:/etc/ssl/certs:ro"
+
+patches:
+  - mkdir:
+      path: /opt/opencode/bin
+      mode: "0755"
+  - copy_file:
+      src: "${HOME}/.local/share/opencode-bin/opencode"
+      dst: /opt/opencode/bin/opencode
+      mode: "0755"
+      replace: true
+
+env:
+  HOME: /workspace/.hpc-assistant/home
+  USER: "${USER}"
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+  # Absolute token path: with HOME=…/.hpc-assistant/home, a relative
+  # `{file:.hpc-assistant/mcp-token}` resolves under HOME and 500s the TUI.
+  OPENCODE_CONFIG_CONTENT: '{"mcp":{"hpc":{"type":"remote","url":"http://host.microsandbox.internal:8765/mcp","headers":{"X-HPC-MCP-Token":"{file:/workspace/.hpc-assistant/mcp-token}"},"oauth":false,"enabled":true}}}'
+
+scripts:
+  opencode: |
+    exec /opt/opencode/bin/opencode

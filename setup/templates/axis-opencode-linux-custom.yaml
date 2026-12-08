@@ -1,0 +1,61 @@
+# AXIS policy template for a sandboxed HPC Assistant session: OpenCode on Linux/WSL,
+# with an OpenAI-compatible endpoint of your own (`--inference custom-openai`).
+#
+# This is axis-opencode-linux.yaml with your endpoint as the model provider; that file
+# explains the rest. Keep the two the same apart from the model entry.
+#
+# Setup fills in the model entry from --api-base and writes the result to
+# ~/.config/hpc-assistant/sandbox/. To fill it in by hand instead, copy this file, replace
+# CUSTOM_HOST and CUSTOM_PORT in the model entry with your endpoint's host and port, and
+# keep the copy outside the project: the agent can change any file in the project, so a
+# policy there would let it widen its next session.
+version: 1
+name: hpc-assistant-opencode
+
+filesystem:
+  read_only:
+    - /usr
+    - /lib
+    - /lib64
+    - /bin
+    - /sbin
+    - /etc/ssl/certs
+    - /etc/resolv.conf
+    - /etc/hosts
+    - /etc/passwd
+    - /etc/nsswitch.conf
+    - "~/.opencode/bin"
+  read_write:
+    - "{workspace}"
+    - "{tmpdir}"
+  deny:
+    - "~/.ssh"
+    - "~/.gnupg"
+
+process:
+  # 0 means that limit is not requested (Linux fails closed if a non-zero limit cannot
+  # be enforced).
+  max_processes: 0
+  max_memory_mb: 0
+  cpu_rate_percent: 0
+
+network:
+  mode: proxy
+  policies:
+    # The model provider. This entry is the only difference between the backends' policies.
+    - name: model
+      endpoints:
+        - host: "{{CUSTOM_HOST}}"
+          port: {{CUSTOM_PORT}}
+    # The hpc-mcp bridge on host loopback. The proxy forwards to it; the sandbox cannot
+    # connect to it, or to any other local port, directly. The port matches the hpc
+    # entry that --sandbox writes into opencode.json.
+    - name: hpc-mcp
+      endpoints:
+        - host: "127.0.0.1"
+          port: 8765
+    # The LUMI AI Factory knowledge-base MCP server.
+    - name: knowledge-base
+      endpoints:
+        - host: "lumi-aif-agents.2.rahtiapp.fi"
+          port: 443

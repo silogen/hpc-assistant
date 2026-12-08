@@ -32,6 +32,7 @@ EXCLUDES=(
   "build/" "*.o" "*.so" "*.sif" "slurm-*.out" "slurm-*.err"
   ".opencode/" ".claude/" "AGENTS.md" "CLAUDE.md"
   "opencode.json" ".mcp.json" ".hpc-assistant.json" "sync-to-remote.sh"
+  ".axis-sandbox.sb"
 )
 
 args=(-a --human-readable --itemize-changes)

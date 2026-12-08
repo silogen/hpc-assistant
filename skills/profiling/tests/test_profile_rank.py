@@ -51,6 +51,12 @@ def run_helper(env_extra, args, tmp):
     return subprocess.run(helper_cmd(*args), env=env, capture_output=True, text=True)
 
 
+linux_only = unittest.skipUnless(
+    sys.platform.startswith("linux"),
+    "profile_rank.py reads os.sched_getaffinity, which only Linux has",
+)
+
+
 class ProfileRankTests(unittest.TestCase):
     def test_rejects_login_like_host_without_task(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +67,7 @@ class ProfileRankTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("compute task", result.stderr)
 
+    @linux_only
     def test_runs_fake_profiler_and_isolates_rank_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             bindir = make_fake_bin(tmp)
@@ -78,6 +85,7 @@ class ProfileRankTests(unittest.TestCase):
             ran = json.loads((rank_dir / "ran.json").read_text())
             self.assertEqual(ran["app"], ["./myapp", "--flag"])
 
+    @linux_only
     def test_two_ranks_do_not_collide(self):
         with tempfile.TemporaryDirectory() as tmp:
             bindir = make_fake_bin(tmp)

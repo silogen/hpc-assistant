@@ -648,3 +648,34 @@ class TestAuditLog:
             policy.audit("run_command", Decision(allowed=True))
         finally:
             config.audit_log_path.parent.chmod(0o700)
+
+    def test_a_symlinked_audit_log_is_not_followed(self, policy, config, tmp_path_factory):
+        # The working copy is the agent's to write and the bridge runs outside any
+        # sandbox, so a planted link would make every audit line an append to that file.
+        from hpc_mcp.policy import Decision
+
+        victim = tmp_path_factory.mktemp("outside") / "victim"
+        victim.write_text("original\n", encoding="utf-8")
+        config.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        config.audit_log_path.symlink_to(victim)
+        policy.audit("run_command", Decision(allowed=True), argv=["ls"])
+        assert victim.read_text(encoding="utf-8") == "original\n"
+
+    def test_a_symlinked_audit_directory_is_not_followed(
+        self, policy, config, tmp_path_factory
+    ):
+        from hpc_mcp.policy import Decision
+
+        outside = tmp_path_factory.mktemp("outside")
+        config.audit_log_path.parent.symlink_to(outside, target_is_directory=True)
+        policy.audit("run_command", Decision(allowed=True), argv=["ls"])
+        assert list(outside.iterdir()) == []
+
+    def test_a_refused_audit_write_is_reported_once(self, policy, config, capsys, tmp_path_factory):
+        from hpc_mcp.policy import Decision
+
+        config.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        config.audit_log_path.symlink_to(tmp_path_factory.mktemp("outside") / "victim")
+        policy.audit("run_command", Decision(allowed=True))
+        policy.audit("run_command", Decision(allowed=True))
+        assert capsys.readouterr().err.count("cannot write the audit log") == 1

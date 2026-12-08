@@ -25,6 +25,7 @@ import os
 import posixpath
 import re
 import shlex
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -152,6 +153,7 @@ class Policy:
             config.limits.scheduler_min_interval_seconds
         )
         self._root_aliases: tuple[str, ...] = ()
+        self._audit_failure_reported = False
 
     # ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -529,13 +531,50 @@ class Policy:
             **({"reason": decision.reason} if decision.reason else {}),
             **fields,
         }
-        path = self.config.audit_log_path
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as handle:
+            fd = open_inside_without_symlinks(
+                self.config.project_dir, self.config.audit_log_path
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(record, default=str) + "\n")
-        except OSError:
-            pass
+        except (OSError, ValueError) as exc:
+            if not self._audit_failure_reported:
+                self._audit_failure_reported = True
+                print(
+                    f"hpc-mcp: cannot write the audit log {self.config.audit_log_path}: {exc}",
+                    file=sys.stderr,
+                )
+
+
+def open_inside_without_symlinks(root: Path, target: Path) -> int:
+    """Open `target` for appending, refusing a symlink at any step below `root`.
+
+    The project directory is the agent's to write, and this process runs outside any
+    sandbox the agent is in. A symlink planted at the log, or at a directory on the way to
+    it, would turn every audit line into an append to a file of the agent's choosing.
+    Each component is opened relative to the previous one, so there is no window between
+    checking a path and using it.
+    """
+    relative = Path(os.path.normpath(target)).relative_to(root)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in relative.parent.parts:
+            try:
+                os.mkdir(part, 0o777, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, directory_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return os.open(
+            relative.name,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+            0o666,
+            dir_fd=fd,
+        )
+    finally:
+        os.close(fd)
 
 
 _GIT_DEFAULT_PAGERS = frozenset({"less", "more", "cat"})

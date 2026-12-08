@@ -69,6 +69,14 @@ class TestValidation:
         # user's ssh-agent, which is the promise the whole design rests on.
         assert "ssh-agent" in str(caught.value)
 
+    @pytest.mark.parametrize("host", ["-F/tmp/evil_config", "-oProxyJump=elsewhere", "-"])
+    def test_a_host_that_ssh_would_read_as_an_option_is_refused(self, tmp_path, host):
+        document = config_document()
+        document["remote"]["host"] = host
+        with pytest.raises(ConfigError) as caught:
+            load_config(write_config(tmp_path, document))
+        assert "option" in str(caught.value)
+
     def test_a_relative_project_root_is_refused(self, tmp_path):
         document = config_document()
         document["remote"]["project_root"] = "work/project"
@@ -197,11 +205,24 @@ class TestDerivedPaths:
         config = load_config(write_config(tmp_path, config_document()))
         assert config.audit_log_path == tmp_path / ".hpc-assistant" / "audit.log"
 
-    def test_an_absolute_audit_log_is_left_alone(self, tmp_path):
+    def test_an_absolute_audit_log_inside_the_project_is_accepted(self, tmp_path):
         document = config_document()
-        document["audit"] = {"log": "/tmp/hpc-audit.log"}
+        inside = tmp_path.resolve() / "logs" / "audit.log"
+        document["audit"] = {"log": str(inside)}
         config = load_config(write_config(tmp_path, document))
-        assert config.audit_log_path == Path("/tmp/hpc-audit.log")
+        assert config.audit_log_path == inside
+
+    @pytest.mark.parametrize(
+        "log", ["/tmp/hpc-audit.log", "../audit.log", ".hpc-assistant/../../x.log", "."]
+    )
+    def test_an_audit_log_outside_the_project_is_refused(self, tmp_path, log):
+        # The bridge writes this file outside any sandbox, and the config naming it lives
+        # where the agent can write. Outside the project, it could be any file at all.
+        document = config_document()
+        document["audit"] = {"log": log}
+        with pytest.raises(ConfigError) as caught:
+            load_config(write_config(tmp_path, document))
+        assert "inside the project directory" in str(caught.value)
 
     def test_local_root_defaults_to_the_config_directory(self, tmp_path):
         document = config_document()
