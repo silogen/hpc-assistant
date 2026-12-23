@@ -21,8 +21,9 @@ Frontier.
   on Frontier
 - **Runs where you want it** — on your own machine against the cluster over SSH, or on the
   login node itself
-- **Agent-agnostic** — generic skill format; Claude Code and OpenCode supported, others
-  addable
+- **Agent-agnostic** — generic skill format; Claude Code and OpenCode supported, and a
+  minimal Grok Build integration (the setup wizard, or `--framework grok-build`, with a
+  local-mode guard hook), others addable
 - **Login-node friendly** — no `pip install` required; Python dependencies run inside
   Singularity or Apptainer containers
 
@@ -33,143 +34,31 @@ Frontier.
 | LUMI | Profiling, Resource Management, Slurm Job Management, Energy Consumption Profiling | Remote MCP ([LUMI AI Factory](https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server), default) **or** local ChromaDB | [LUMI User Guide](https://github.com/Lumi-supercomputer/lumi-userguide) |
 | Frontier (OLCF) | Profiling, Resource Management, Slurm Job Management, Energy Consumption Profiling, Frequency and Power Capping | Local ChromaDB, built by `hpc-assistant-init` on first run | [Frontier User Guide](https://docs.olcf.ornl.gov/systems/frontier_user_guide.html) ([source](https://github.com/olcf/olcf-user-docs)) |
 
-Frontier is supported on the login node ([option B below](#b-on-the-login-node)). Local mode
-and the remote-MCP knowledge base are LUMI-only for now.
+Frontier runs on the login node. Local mode is not permitted there and
+`hpc-assistant-init --local --site frontier` refuses, naming the reason — it used to
+succeed and write a configuration granting another cluster's paths.
 
 ## Quick start
 
-**Prerequisites.** An agent framework, and Python 3.10+ for local mode. 
+**Install instructions live with the site**, because they differ by cluster: which paths
+exist, whether local mode is permitted, what the knowledge base needs.
 
-Install OpenCode
-(the default):
+| Site | Install guide |
+| --- | --- |
+| LUMI | [sites/lumi/README.md](sites/lumi/README.md) — login node or local mode |
+| Frontier (OLCF) | [sites/frontier/README.md](sites/frontier/README.md) — login node |
 
-```bash
-curl -fsSL https://opencode.ai/install | bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-```
+Running a cluster that is not listed? See
+[docs/private-sites.md](docs/private-sites.md), which covers a site directory kept
+outside this repository, and [adding a site](#adding-a-site) for one contributed here.
 
-Or Claude Code:
+**Prerequisites**, wherever you install: an agent — [Claude Code](https://claude.com/claude-code)
+or [OpenCode](https://opencode.ai) — an inference key, and Python 3.10+ on your own
+machine if you use local mode.
 
-```bash
-curl -fsSL https://claude.ai/install.sh | bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-```
-
-You also need an API key for whichever [inference backend](docs/backends.md) you choose.
-Singularity or Apptainer is needed only for the on-cluster extras — the knowledge-base
-containers and, for Claude Code with Aitta, the proxy.
-
-Then clone this repository:
-
-```bash
-git clone https://github.com/silogen/hpc-assistant.git $HOME/hpc-assistant
-```
-
-**Decide where the agent runs.** In local mode it runs on your own machine and uses the
-login node only for scheduler and file operations, which keeps recursive listing and
-content search off the parallel filesystem. That is the recommended placement. Run it on
-the login node instead when you need to work directly against data that cannot leave the
-cluster.
-
-### A. Local mode — agent on your own machine (recommended)
-
-Set up SSH multiplexing, then run one command inside a local clone of your project:
-
-```bash
-# 1. In ~/.ssh/config — without this, every operation opens a new SSH connection
-#    Host lumi
-#        HostName lumi.csc.fi
-#        User <your-username>
-#        ControlMaster auto
-#        ControlPath ~/.ssh/cm-%r@%h:%p
-#        ControlPersist 10m
-ssh lumi true && ssh -O check lumi
-
-# 2. Installs the bridge that gives the agent its cluster tools, configures the
-#    project, and verifies the connection. --remote-host is the Host alias from
-#    step 1, so these two have to agree.
-cd ~/projects/myapp
-$HOME/hpc-assistant/scripts/hpc-assistant-local-setup \
-  --remote-host lumi \
-  --remote-root /scratch/project_465000000/myuser/myapp \
-  --account project_465000000
-
-# 3. Run the agent locally
-export ANTHROPIC_API_KEY=your-key-here
-opencode
-```
-
-The bridge installs into a virtualenv of its own; re-running the command is how you upgrade
-it. Nothing is installed on the cluster.
-
-With `--sandbox --sandbox-backend axis|microsandbox`, setup prepares the project to run
-OpenCode inside [AXIS](https://github.com/ROCm/axis) or
-[MicroSandbox](https://github.com/microsandbox/microsandbox). There is no OS-based default.
-The bridge runs outside the sandbox and becomes the agent's only route to the cluster.
-See **[docs/SANDBOX.md](docs/SANDBOX.md)**.
-
-### B. On the login node
-
-For sites that install this repository on a shared path, the Lmod module plus
-`hpc-assistant-init` is the shortest route. It copies skills and agent config into your
-project directory without prompting for credentials or starting containers:
-
-```bash
-module use $HOME/hpc-assistant/modulefiles
-module load hpc-assistant
-
-cd ~/projects/myapp
-hpc-assistant-init
-export ANTHROPIC_API_KEY=your-key-here
-opencode
-```
-
-On Frontier, load the Frontier module instead. It selects the site for you, and the first
-`hpc-assistant-init` clones the OLCF Frontier User Guide and builds the local knowledge
-base (this needs `build-db.sif` and `chroma-mcp.sif`; see
-[docs/on-cluster-setup.md](docs/on-cluster-setup.md)). Run it from a project directory on
-Orion, not `$HOME`:
-
-```bash
-module use $HOME/hpc-assistant/modulefiles
-module load hpc-assistant/1.0-frontier
-
-cd /lustre/orion/<project>/scratch/$USER/myapp
-hpc-assistant-init            # or: hpc-assistant-init --site FRONTIER
-export ANTHROPIC_API_KEY=your-key-here
-opencode
-```
-
-For a guided setup with all the options — including the local-ChromaDB knowledge base and
-Claude Code with Aitta — use the wizard, `bash setup/setup.sh`, and see
-[docs/on-cluster-setup.md](docs/on-cluster-setup.md).
-
-### Using Aitta instead
-
-Both paths take `--inference aitta` and read `AITTA_TOKEN`. For local mode:
-
-```bash
-hpc-assistant-local-setup --inference aitta \
-  --remote-host lumi \
-  --remote-root /scratch/project_465000000/myuser/myapp \
-  --account project_465000000
-export AITTA_TOKEN=your-token-here
-opencode
-```
-
-Or on the login node:
-
-```bash
-hpc-assistant-init --inference aitta
-export AITTA_TOKEN=your-token-here
-opencode
-```
-
-> The Aitta model must be running before you can use it. If it is not, your first request
-> triggers Aitta to allocate compute and load it, which can take several minutes.
-
-OpenCode talks to Aitta directly. Claude Code only speaks the Anthropic API, so that
-combination additionally needs the LiteLLM proxy — see [docs/backends.md](docs/backends.md).
+Local mode can also run the agent inside a sandbox (AXIS or MicroSandbox) instead of
+directly on your machine, with `hpc-mcp` staying on the host as the agent's only route to
+the cluster. See [docs/SANDBOX.md](docs/SANDBOX.md).
 
 ### Skills only, no cluster setup
 
@@ -188,20 +77,39 @@ directly:
 npx skills add silogen/hpc-assistant --skill profiling --agent opencode
 ```
 
-This repository is also a Claude Code / Codex / Cursor plugin marketplace. In Claude Code:
+This repository is also a Claude Code / Codex / Grok Build plugin marketplace. In Claude
+Code:
 
 ```text
 /plugin marketplace add silogen/hpc-assistant
-/plugin install hpc-assistant-skills@hpc-assistant
+/plugin install hpc-assistant-lumi@hpc-assistant
 ```
+
+One plugin per cluster: `hpc-assistant-lumi` or `hpc-assistant-frontier`, installing that
+site's skills. Grok Build reads `.cursor-plugin/marketplace.json`, which a team admin
+imports as a marketplace from the Grok Build dashboard.
 
 Either way installs `geak-optimization` too — same opt-in behavior as the full setup: it
 only copies markdown, never the GEAK package itself.
 
+## Adding a site
+
+Copy the site that most resembles your cluster — `cp -r sites/lumi sites/mysite` — then
+edit its skills, system prompt, README and `site.conf` for the new machine. Starting from
+a site that works somewhere beats filling in a blank one: the job becomes subtraction and
+correction rather than invention.
+
+Hunt for the donor's specifics — its partition names, CLI tools and paths. A test checks
+for the obvious half of that, by comparing each site's files against every other site's
+declared partition, readable paths and login commands.
+
+A cluster kept out of this repository works the same way, from a directory anywhere on
+disk: [docs/private-sites.md](docs/private-sites.md).
+
 ## Skills
 
-Skills live in `skills/` as generic markdown: a `SKILL.md` with YAML frontmatter and
-instructions, plus optional `references/`. Setup copies them into `.opencode/skills/` or
+Skills live in `sites/<site>/skills/` as generic markdown: a `SKILL.md` with YAML
+frontmatter and instructions, plus optional `references/`, `scripts/` and `templates/`. Setup copies them into `.opencode/skills/` or
 `.claude/skills/`.
 
 | Skill | Scope | Description |
@@ -235,7 +143,7 @@ Enabling it copies the skill's instructions into the agent; it does not install 
 itself. Once enabled, ask the agent to use it — e.g. *"Use GEAK to optimize kernel.hip"* —
 and it installs GEAK, builds the environment, and submits the optimization job.
 On Frontier, the skill's `scripts/frontier/` helpers install GEAK v4 and submit the job;
-read `skills/geak-optimization/references/frontier.md` first (MI250X is not a validated
+read `sites/frontier/skills/geak-optimization/references/frontier.md` first (MI250X is not a validated
 GEAK target).
 
 Frontier is a site: `hpc-assistant-init --site FRONTIER` copies the Frontier skills
@@ -245,13 +153,16 @@ and, on first run, builds a local ChromaDB from the OLCF Frontier User Guide
 and `chroma-mcp.sif` under `~/.local/share/hpc-assistant/sif/`. OpenCode starts the
 Chroma server from the image; there is no `chroma-mcp` instance to keep running.
 `setup/setup.sh` is the interactive alternative, not a required second step.
-Loading `hpc-assistant/1.0-frontier` sets `HPC_ASSISTANT_SITE`, which init uses
-when `--site` is omitted. Inference choices are the same as on LUMI (`anthropic`
-by default for init, or `aitta` / `custom-openai`).
+Loading Frontier's `hpc-assistant` module sets `HPC_ASSISTANT_SITE`, which init uses
+when `--site` is omitted. The inference flags are the same as on LUMI, but the
+default differs: each site declares its own, and Frontier's is `anthropic` where
+LUMI's is `aitta`.
 
-To add a site: create a directory under `skills/`, write its `SKILL.md`, add the skill name
-to `get_site_config` in `setup/config.sh` (`SITE_SKILLS` for always-on, `SITE_OPTIONAL_SKILLS`
-for opt-in), and re-run setup.
+To add a site: copy the site that most resembles your cluster — `cp -r sites/lumi
+sites/mysite` — then edit its skills and `site.conf` for the new machine. Starting from a
+site that works somewhere beats filling in a blank one; the job is subtraction and
+correction rather than invention. Watch for the donor's specifics: its partition names,
+its CLI tools, its paths.
 
 ## Documentation
 
@@ -267,19 +178,22 @@ for opt-in), and re-run setup.
 Repository layout:
 
 ```text
-skills/        Agent skills, copied into your project by setup, or installed as a plugin
-.claude-plugin/, .codex-plugin/, .cursor-plugin/, .agents/plugins/
+sites/         One directory per cluster, holding everything about it:
+                 site.conf, the files it ships, its modulefile, and its skills.
+                 Each site owns every skill it installs, including its own copy
+                 of one another site also has.
+.claude-plugin/, .cursor-plugin/, .agents/plugins/
                Plugin + marketplace manifests (skills-only install)
-setup/         setup.sh, launch.sh, teardown.sh, config.sh, templates/, dockerfiles/
+setup/         setup.sh, launch.sh, teardown.sh, config.sh, frameworks/, templates/, dockerfiles/
 scripts/       hpc-assistant-init, hpc-assistant-local-setup
 hpc-mcp/       MCP bridge: bounded cluster tools over your own SSH connection
-modulefiles/   Lmod module for site installs
 docs/          The documents listed above
 ```
 
 Setup writes into *your project directory*, not the repository: `opencode.json` +
 `AGENTS.md` + `.opencode/skills/` for OpenCode, `CLAUDE.md` + `.claude/skills/` for Claude
-Code, and `.hpc-assistant.json` — the policy boundary — in local mode.
+Code, `AGENTS.md` + `.cursor/skills/` + `.cursor/mcp.json` for Grok Build, and
+`.hpc-assistant.json` — the policy boundary — in local mode.
 
 ## How it works
 

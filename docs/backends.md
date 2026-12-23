@@ -92,18 +92,19 @@ What setup wires up:
 
 - **Claude Code** — `claude mcp add --transport http lumi-aif https://lumi-aif-agents.2.rahtiapp.fi/mcp`
 - **OpenCode** — an `mcp.lumi-aif` block of `{ "type": "remote", "url": "..." }` in `opencode.json`
-- **Generic** — point your own client at the URL, e.g.
+- **Any other client** — it is an ordinary HTTP MCP endpoint, e.g.
   `fastmcp call https://lumi-aif-agents.2.rahtiapp.fi/mcp retrieve_docs 'query=...' 'k=2'`
 
 The generated system prompt instructs the model to call `retrieve_docs` before falling back
 on general knowledge.
 
-### None — Frontier
+### None
 
-Frontier does not configure a knowledge-base server. `hpc-assistant-init --site FRONTIER`
-installs the Frontier skills and leaves inference on the existing choices (Anthropic by
-default, or Aitta, or a custom OpenAI-compatible endpoint). The system prompt tells the
-agent to stay within those skills.
+A site whose `site.conf` says `knowledge_base.kind = none` installs its skills and says
+so: its system prompt tells the agent to work from the skills and to state plainly when
+it is going beyond them. No site shipped here uses this today — Frontier builds a local
+index, below — but it is wired through and is what a cluster with no documentation
+source should declare rather than pointing at something broken.
 
 ### Local ChromaDB
 
@@ -139,10 +140,35 @@ Use from any project directory with `claude --add-dir /path/to/hpc-assistant`.
 With Aitta this is one fewer moving part than Claude Code: OpenCode connects straight to
 the endpoint, so there is no proxy container to manage.
 
-### Generic / other frameworks
+### Grok Build
 
-Skills are plain markdown under `skills/`, and the services run independently. Configure
-your framework to use the knowledge-base MCP for RAG queries, read the skill files for
-instruction context, and — if using Aitta with an Anthropic-format client — point it at the
-proxy. The proxy accepts Anthropic-format requests at `/v1/messages` with model name
-`aitta`, and OpenAI-format requests at `/v1/chat/completions`.
+Installation through the setup wizard or `hpc-assistant-init --framework grok-build`:
+
+- Skills from the site are copied to `.cursor/skills/`
+- An `AGENTS.md` is written with the assistant instructions
+- A site's remote knowledge-base MCP, and in local mode the `hpc` bridge, are registered in
+  `.cursor/mcp.json`. A site with no knowledge base registers nothing; a local ChromaDB is
+  not wired up, so it is neither built nor started
+- In local mode, a guard hook, sandbox settings and Auto-review instructions
+  (`.cursor/permissions.json`) are written. See
+  [LOCAL-MODE.md](LOCAL-MODE.md#grok-build) for what they cover and the Grok Build
+  settings they rely on
+
+Grok Build uses the models selected in the app itself, so there is no inference backend to
+choose and no LiteLLM proxy. Prompts and code go to Grok Build's service.
+
+### Other frameworks
+
+Claude Code, OpenCode and Grok Build are the frameworks setup configures. There is no
+generic option: a framework is supported once HPC Assistant knows how to write its config,
+and adding one means a file under `setup/frameworks/`, a line in the wizard menu, and one
+arm in each dispatcher in `setup/config.sh`. The wizard follows those answers — whether
+the framework brings its own models, and whether an OpenAI-compatible endpoint needs the
+LiteLLM proxy — rather than leaving the user to wire it up.
+
+Nothing stops you driving the pieces by hand — skills are plain markdown under
+`sites/<site>/skills/`, and the knowledge base and proxy are ordinary services. The proxy
+accepts Anthropic-format requests at `/v1/messages` with model name `aitta`, and
+OpenAI-format requests at `/v1/chat/completions`. But `setup.sh` will not produce that
+configuration for you, and `--framework` accepts only `claude-code`, `opencode` and
+`grok-build`.

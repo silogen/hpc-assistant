@@ -69,6 +69,25 @@ so Read/Glob cannot leave the project, `"ls *"` / `"find *"` / `"cat *"` set to 
 bash cannot walk around that, and `edit` denied on `opencode.json`, `.hpc-assistant.json`
 and `AGENTS.md` so the assistant cannot rewrite its own policy.
 
+Grok Build has no overlay file. Local mode writes the same kind of guard as Grok Build
+hooks, a `.cursor/sandbox.json` and a `.cursor/permissions.json`, described in
+[LOCAL-MODE.md](LOCAL-MODE.md#grok-build). Its shell hook applies the bash rules the
+OpenCode overlay writes, in the same order. Its file hook keeps every tool that runs on
+this machine inside the project, except that a read may also reach Grok Build's own
+folders, and refuses writes to the policy files whatever the tool. An MCP tool is exempt
+from the project boundary, because its paths are on the cluster and the bridge bounds
+them there, but not from the policy files. It also turns on Grok Build's read boundary
+and sandbox network default, and gives Auto-review instructions to ask before bridge
+calls and deletes.
+
+The shell rules match command text, not resolved paths, so a path the guard cannot read
+is asked about rather than refused.
+
+Two things it cannot do. Grok Build does not apply the guard's "ask" for `hpc` calls, so
+the per-call approval comes from Grok Build's Allowlist mode with no MCP tools allowlisted,
+not from the project files. And whether Grok Build applies the guard's answers to commands
+on your own command allowlist is not yet known, so that list is best left empty.
+
 That overlay lives in `opencode.json` — or `.claude/settings.json` for Claude Code — and
 not in `.hpc-assistant.json`, because the bridge cannot show an approval dialog. The two
 layers are therefore complementary: the bridge bounds what is reachable, the harness

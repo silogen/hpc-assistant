@@ -19,6 +19,11 @@ from pathlib import Path
 
 from .errors import ConfigError
 
+#: Transports a site may declare. Defined here rather than in transport/factory.py so
+#: the dependency runs one way: the factory imports this, and config imports nothing
+#: from the factory.
+KNOWN_TRANSPORTS = ("ssh", "local")
+
 CONFIG_FILENAME = ".hpc-assistant.json"
 # Only rsync is supported. git and sshfs were designed but never tested end to end, so
 # they are rejected rather than half-supported. Re-adding one means listing it here and
@@ -97,6 +102,17 @@ class Config:
     rsync_excludes: tuple[str, ...] = field(default=())
     login_commands: tuple[str, ...] = ()
     env_probes: tuple[str, ...] = DEFAULT_ENV_PROBES
+
+    #: How a command reaches the cluster, as the site declares it. "ssh" keeps the
+    #: behaviour every existing config has, so a file written before this field
+    #: existed still loads.
+    transport: str = "ssh"
+
+    #: Which scheduler this cluster runs, and the client commands it offers. The
+    #: backend selects how operations are built and parsed; the command list is a
+    #: classification and rate-limiting list, not an admission list.
+    scheduler_backend: str = "slurm"
+    scheduler_commands: tuple[str, ...] = ()
 
     @property
     def project_dir(self) -> Path:
@@ -215,20 +231,10 @@ def load_config(path: Path | None = None) -> Config:
     if not isinstance(remote_raw, dict):
         raise ConfigError("remote must be an object.")
 
+    # Not validated as an SSH alias here: that rule belongs to the SSH transport, and
+    # is applied when one is built. A site using another transport may legitimately
+    # put something else in this field.
     host = str(_require(remote_raw, "host", "remote"))
-    if "@" in host:
-        raise ConfigError(
-            f"remote.host must be an SSH host alias, not {host!r}. Define a Host block "
-            f"in ~/.ssh/config and name it here, so authentication stays with your "
-            f"ssh-agent and no credential is ever passed through this bridge."
-        )
-    if any(c.isspace() for c in host):
-        raise ConfigError(f"remote.host must not contain whitespace, got {host!r}.")
-    if host.startswith("-"):
-        raise ConfigError(
-            f"remote.host must be an SSH host alias, got {host!r}: a leading '-' would "
-            f"reach ssh as an option rather than as the host to connect to."
-        )
 
     project_root = str(_require(remote_raw, "project_root", "remote"))
     # Checked before absoluteness, because "$SCRATCH/work" is both unexpanded and
@@ -391,6 +397,25 @@ def load_config(path: Path | None = None) -> Config:
     else:
         env_probes = DEFAULT_ENV_PROBES
 
+    # Rendered from the site's site.conf. Defaulted rather than required so a config
+    # written before these fields existed still loads.
+    transport = str(data.get("transport") or "ssh")
+    if transport not in KNOWN_TRANSPORTS:
+        raise ConfigError(
+            f"transport must be one of {', '.join(KNOWN_TRANSPORTS)}, got {transport!r}."
+        )
+
+    scheduler_raw = data.get("scheduler") or {}
+    if not isinstance(scheduler_raw, dict):
+        raise ConfigError("scheduler must be an object.")
+    scheduler_backend = str(scheduler_raw.get("backend") or "slurm")
+    commands_raw = scheduler_raw.get("commands") or []
+    if not isinstance(commands_raw, list) or not all(
+        isinstance(c, str) for c in commands_raw
+    ):
+        raise ConfigError("scheduler.commands must be a list of strings.")
+    scheduler_commands = tuple(commands_raw)
+
     return Config(
         path=config_path,
         site=str(data.get("site") or "unknown"),
@@ -408,4 +433,7 @@ def load_config(path: Path | None = None) -> Config:
         rsync_excludes=excludes,
         login_commands=login_commands,
         env_probes=env_probes,
+        transport=transport,
+        scheduler_backend=scheduler_backend,
+        scheduler_commands=scheduler_commands,
     )

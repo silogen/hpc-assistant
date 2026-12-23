@@ -5,6 +5,13 @@
 # The template is rendered by a shell script and validated by Python. Nothing else connects
 # the two, so without this test they can drift apart silently and the first person to find
 # out is a user running init for the first time.
+#
+# This is a contract test: does what the shell writes load as what Python expects. It
+# used to assert LUMI's values by name — lumi-allocations, /appl/local/containers,
+# small-g — which pinned the hardcoding that put LUMI's paths into every project
+# whatever site was asked for. Site-specific values now come from site.conf, so the
+# substitutions below are a stand-in site, and what each site actually renders is
+# covered by tests/parity.
 
 from __future__ import annotations
 
@@ -18,14 +25,27 @@ TEMPLATE = (
     Path(__file__).resolve().parents[2] / "setup" / "templates" / "hpc-assistant-local.json"
 )
 
+# A stand-in site. The point is that every placeholder is filled and the result loads,
+# not that these particular values are anyone's.
 SUBSTITUTIONS = {
-    "{{HPC_SITE}}": "LUMI",
-    "{{REMOTE_HOST}}": "lumi",
-    "{{REMOTE_ROOT}}": "/scratch/project_465000000/work",
-    "{{SLURM_ACCOUNT}}": "project_465000000",
-    "{{DEFAULT_PARTITION}}": "small-g",
+    "{{HPC_SITE}}": "Testsite",
+    "{{REMOTE_HOST}}": "testsite",
+    "{{REMOTE_ROOT}}": "/scratch/project_000/work",
+    "{{SLURM_ACCOUNT}}": "project_000",
+    "{{DEFAULT_PARTITION}}": "gpu",
+    "{{GPUS_PER_NODE}}": "1",
     "{{LOCAL_ROOT}}": "/home/me/projects/myapp",
-    "{{SSHFS_MOUNTPOINT}}": "/home/me/mnt/lumi",
+    "{{SSHFS_MOUNTPOINT}}": "/home/me/mnt/testsite",
+    "{{READABLE_PATHS}}": '["/opt/site/containers"]',
+    "{{LOGIN_COMMANDS}}": '["site-quota"]',
+    "{{ENV_PROBES}}": '["ROCM_PATH"]',
+    "{{SCHEDULER_BACKEND}}": "slurm",
+    "{{SCHEDULER_COMMANDS}}": '["sinfo", "squeue", "sbatch"]',
+    "{{TRANSPORT}}": "ssh",
+    "{{PREAMBLE_MODULES}}": '["rocm/6.3.4"]',
+    "{{PREAMBLE_ENV}}": '{"HTTP_PROXY": "http://proxy:8080"}',
+    "{{PREAMBLE_COMMANDS}}": '["source /project/venv/bin/activate"]',
+    "{{PREAMBLE_APPLY_TO_SCHEDULER}}": "false",
 }
 
 
@@ -46,25 +66,19 @@ class TestShippedTemplate:
     @pytest.mark.parametrize("mode", FILE_ACCESS_MODES)
     def test_it_loads_in_every_file_access_mode(self, tmp_path, mode):
         config = load_config(render(tmp_path, mode))
+        # Every placeholder reaches the loader as the value the renderer put there.
+        # Which values a given site supplies is tests/parity's business.
         assert config.file_access.mode == mode
-        assert config.remote.host == "lumi"
-        assert config.remote.project_root == "/scratch/project_465000000/work"
-        assert config.slurm.partition == "small-g"
+        assert config.remote.host == "testsite"
+        assert config.remote.project_root == "/scratch/project_000/work"
+        assert config.slurm.partition == "gpu"
         assert config.slurm.extra_directives == ()
-        assert config.login_commands == (
-            "lumi-allocations",
-            "lumi-quota",
-            "lumi-workspaces",
-        )
+        assert config.login_commands == ("site-quota",)
         assert config.env_probes == ("ROCM_PATH",)
-        # The site's container images live outside any project. Without this the
-        # assistant cannot reach them. Both collections are listed: the slurm skill's
-        # examples point at /appl/local/laifs/containers, and a path the skill documents
-        # but the config refuses is worse than one that is merely missing.
-        assert config.remote.readable_paths == (
-            "/appl/local/containers",
-            "/appl/local/laifs/containers",
-        )
+        # Paths outside the project the assistant may read. The site's container images
+        # live outside any one project, and a path a skill documents but the config
+        # refuses is worse than one that is merely missing.
+        assert config.remote.readable_paths == ("/opt/site/containers",)
 
     def test_the_declared_limits_match_the_template_defaults(
         self, tmp_path
@@ -100,3 +114,55 @@ class TestShippedTemplate:
         assert "mcp__hpc__*" in text
         assert "denies edits of this file" in text
         load_config(render(tmp_path, "rsync"))
+
+
+class TestRenderedFixturesLoad:
+    """What the installer actually wrote, loaded by the bridge.
+
+    The contract test above renders the template with a stand-in site. These take the
+    real output recorded by tests/parity and feed it to the loader, which is the only
+    place the shell renderer and the Python loader meet for the fields added with
+    config-driven transport selection.
+    """
+
+    FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "parity" / "fixtures"
+
+    def _local_configs(self):
+        return sorted(self.FIXTURES.glob("*/installed/.hpc-assistant.json"))
+
+    def test_there_are_local_mode_fixtures_to_check(self):
+        assert self._local_configs(), "no rendered local-mode configs recorded"
+
+    def test_every_rendered_config_loads(self, tmp_path):
+        for recorded in self._local_configs():
+            text = recorded.read_text(encoding="utf-8")
+            # Recorded snapshots carry placeholders for machine-specific paths.
+            text = text.replace("{{PROJECT_DIR}}", str(tmp_path)).replace(
+                "{{HOME}}", str(tmp_path)
+            )
+            path = tmp_path / ".hpc-assistant.json"
+            path.write_text(text, encoding="utf-8")
+            config = load_config(path)
+            assert config.transport in ("ssh", "local"), recorded
+            assert config.scheduler_backend, recorded
+            assert config.scheduler_commands, recorded
+
+    def test_the_site_supplies_its_own_paths(self, tmp_path):
+        """The defect this replaced: readable_paths, login_commands and env_probes were
+        literal LUMI data inside a parameterized template, so every project got LUMI's
+        directories whatever site was asked for."""
+        for recorded in self._local_configs():
+            text = recorded.read_text(encoding="utf-8")
+            text = text.replace("{{PROJECT_DIR}}", str(tmp_path)).replace(
+                "{{HOME}}", str(tmp_path)
+            )
+            path = tmp_path / ".hpc-assistant.json"
+            path.write_text(text, encoding="utf-8")
+            config = load_config(path)
+            if config.site.lower() != "lumi":
+                assert not any(
+                    p.startswith("/appl/local") for p in config.remote.readable_paths
+                ), f"{recorded} carries LUMI's readable paths"
+                assert not any(
+                    c.startswith("lumi-") for c in config.login_commands
+                ), f"{recorded} carries LUMI's login commands"

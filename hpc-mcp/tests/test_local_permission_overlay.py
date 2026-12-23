@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# The overlay lives in setup/config.sh. Nothing else writes permission.hpc_* / mcp__hpc__*,
+# The overlays live in setup/frameworks/ and are defined once config.sh is sourced.
+# Nothing else writes permission.hpc_* / mcp__hpc__*,
 # so without this test the init path and the docs can drift and the first person to notice
 # is someone whose assistant talks to the cluster without asking.
 

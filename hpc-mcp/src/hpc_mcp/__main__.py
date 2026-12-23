@@ -18,7 +18,8 @@ from .config import load_config
 from .errors import HpcMcpError
 from .policy import Policy
 from .session import Session
-from .transport import LocalTransport, SSHTransport
+from .transport import LocalTransport
+from .transport.factory import build_transport
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -44,8 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("remote", "local"),
         default="remote",
         help=(
-            "remote: reach the cluster over SSH (the default, for an agent on your own "
-            "machine). local: the agent is already on a cluster node."
+            "remote: use the transport the site declares, normally SSH (the default, "
+            "for an agent on your own machine). local: the agent is already on a "
+            "cluster node, which overrides the site."
         ),
     )
     parser.add_argument(
@@ -125,8 +127,13 @@ async def _check(config_path: Path | None, placement: str) -> int:
     else:
         print(f"workspace       {local_root} (local disk)")
 
+    # --placement local overrides the site: the caller has asserted the agent is
+    # already on a cluster node, which no config file can know. Otherwise the site
+    # decides, via transport.
     transport = (
-        LocalTransport() if placement == "local" else SSHTransport(config.remote.host)
+        LocalTransport()
+        if placement == "local"
+        else build_transport(config.transport, host=config.remote.host)
     )
     session = Session(config, policy, transport)
     try:
@@ -189,11 +196,10 @@ def main(argv: list[str] | None = None) -> int:
         # Imported here so that --check does not pay for loading the MCP machinery.
         from .server import build_server
 
-        transport = LocalTransport() if args.placement == "local" else None
         config = load_config(args.config)
-        server, session = build_server(
-            config, transport=transport or SSHTransport(config.remote.host)
-        )
+        # None lets build_server pick from the site; local is the caller overriding it.
+        transport = LocalTransport() if args.placement == "local" else None
+        server, session = build_server(config, transport=transport)
 
         # One round trip before serving, so the first path the cluster hands back is
         # already understood. Failure here is not fatal: an agent is often started before

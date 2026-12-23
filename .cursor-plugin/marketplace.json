@@ -4,14 +4,49 @@
     "name": "AMD"
   },
   "metadata": {
-    "description": "HPC Assistant plugin marketplace: install only the agent skills, without the setup/MCP infrastructure.",
+    "description": "HPC Assistant plugin marketplace: one plugin per cluster, installing that site's agent skills without the setup/MCP infrastructure.",
     "version": "0.1.0"
   },
   "plugins": [
     {
-      "name": "hpc-assistant-skills",
-      "source": "./",
-      "description": "Agent skills for HPC systems with AMD GPUs: Slurm job submission and containers, project quotas and billing units, rocprofv3 GPU profiling, Omnistat energy profiling, and the GEAK kernel optimizer."
+      "name": "hpc-assistant-lumi",
+      "source": "./sites/lumi",
+      "description": "Agent skills for CSC's LUMI: partitions and billing units, rocprofv3 GPU profiling, Omnistat energy profiling, and the GEAK kernel optimizer.",
+      "keywords": [
+        "amd",
+        "rocm",
+        "hpc",
+        "slurm",
+        "lumi"
+      ],
+      "version": "0.1.0",
+      "author": {
+        "name": "AMD"
+      },
+      "homepage": "https://github.com/silogen/hpc-assistant",
+      "repository": "https://github.com/silogen/hpc-assistant",
+      "license": "MIT",
+      "category": "Developer Tools"
+    },
+    {
+      "name": "hpc-assistant-frontier",
+      "source": "./sites/frontier",
+      "description": "Agent skills for OLCF's Frontier: partitions and accounts, rocprofv3 GPU profiling, Omnistat energy profiling, frequency and power capping, and the GEAK kernel optimizer.",
+      "keywords": [
+        "amd",
+        "rocm",
+        "hpc",
+        "slurm",
+        "frontier"
+      ],
+      "version": "0.1.0",
+      "author": {
+        "name": "AMD"
+      },
+      "homepage": "https://github.com/silogen/hpc-assistant",
+      "repository": "https://github.com/silogen/hpc-assistant",
+      "license": "MIT",
+      "category": "Developer Tools"
     }
   ]
 }

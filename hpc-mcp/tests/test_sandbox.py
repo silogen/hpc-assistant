@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -61,6 +62,24 @@ CUSTOM = ("--inference", "custom-openai", "--api-base", "http://127.0.0.1:8011/v
 SANDBOXFILE = TEMPLATES / "microsandbox-Sandboxfile"
 
 
+def loader_env() -> dict[str, str]:
+    """What a spawned `python3` needs to find its own libpython.
+
+    These tests hand each subprocess a minimal environment, which is the point: an
+    inherited variable would make a test pass for a reason it does not state. The
+    loader path is the exception. actions/setup-python installs a relocatable
+    interpreter that resolves libpython through LD_LIBRARY_PATH, so dropping the
+    variable makes every spawned python3 exit 127 in CI while passing on a machine
+    whose python3 is the system one. tests/parity/parity.py carries these two for
+    the same reason, and nothing in the installer reads them.
+    """
+    return {
+        key: os.environ[key]
+        for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+        if key in os.environ
+    }
+
+
 def bash_path(path: Path | str) -> str:
     """Path as bash sees it. On Windows+WSL, map C:\\foo to /mnt/c/foo."""
     text = str(path)
@@ -87,6 +106,7 @@ def call(function: str, *args: str, home: Path, env: dict[str, str] | None = Non
             "PATH": os.environ["PATH"],
             "HOME": bash_path(home),
             "SETUP_DIR": setup,
+            **loader_env(),
             **(env or {}),
         },
     )
@@ -111,10 +131,25 @@ def policy_endpoints(path: Path = POLICY) -> set[tuple[str, int]]:
     return endpoints
 
 
-def lumi_opencode(directory: Path) -> Path:
+def anthropic_opencode(directory: Path) -> Path:
+    # Renamed from the site-finished "lumi-opencode-anthropic.json" dev shipped: the
+    # restructure moved LUMI's finished files to sites/lumi/ and left the generic,
+    # site-neutral anthropic template here under its own name.
     path = directory / "opencode.json"
-    shutil.copy(TEMPLATES / "lumi-opencode-anthropic.json", path)
+    shutil.copy(TEMPLATES / "opencode-anthropic.json", path)
     return path
+
+
+def load_local_mode_template() -> dict:
+    """hpc-assistant-local.json, with site-rendered {{PLACEHOLDERS}} as JSON null.
+
+    The restructure parameterized every site-specific value (readable_paths, the
+    scheduler, the preamble, ...) that dev's version of this file had hardcoded to
+    LUMI's values, so the raw template is no longer valid JSON on its own. Only the
+    fields this module checks (file_access.rsync.excludes) hold none of them.
+    """
+    text = (TEMPLATES / "hpc-assistant-local.json").read_text(encoding="utf-8")
+    return json.loads(re.sub(r"\{\{[A-Z_]+\}\}", "null", text))
 
 
 @pytest.fixture
@@ -152,7 +187,7 @@ class TestPolicy:
             ["bash", "-c", f"source '{bash_path(CONFIG_SH)}' && echo \"$SANDBOX_MCP_PORT\""],
             capture_output=True,
             text=True,
-            env={"PATH": os.environ["PATH"], "HOME": bash_path(home)},
+            env={"PATH": os.environ["PATH"], "HOME": bash_path(home), **loader_env()},
         )
         assert result.returncode == 0, result.stderr
         assert ("127.0.0.1", int(result.stdout.strip())) in policy_endpoints()
@@ -269,7 +304,11 @@ class TestCustomEndpoint:
 @unix_bash
 class TestRegistration:
     def test_sandbox_mode_registers_the_bridge_by_url(self, tmp_path, home):
-        opencode = lumi_opencode(tmp_path)
+        # LUMI's own finished file, not the generic template: this also checks that
+        # registering the sandbox bridge adds to an existing mcp dict rather than
+        # replacing it, and the site file is where a real pre-existing entry lives.
+        opencode = tmp_path / "opencode.json"
+        shutil.copy(REPO / "sites" / "lumi" / "opencode-anthropic.json", opencode)
         result = call(
             "register_hpc_mcp_server", str(tmp_path), "opencode",
             home=home, env={"SANDBOX_MODE": "true", "SANDBOX_BACKEND": "axis"},
@@ -289,7 +328,7 @@ class TestRegistration:
 
     def test_microsandbox_project_config_stays_on_loopback(self, tmp_path, home):
         # Host OpenCode (no msb) must keep working; guest overrides via opencode-guest/.
-        opencode = lumi_opencode(tmp_path)
+        opencode = anthropic_opencode(tmp_path)
         result = call(
             "register_hpc_mcp_server", str(tmp_path), "opencode",
             home=home,
@@ -301,7 +340,7 @@ class TestRegistration:
         assert hpc["headers"] == {"X-HPC-MCP-Token": "{file:.hpc-assistant/mcp-token}"}
 
     def test_local_mode_still_registers_a_command(self, tmp_path, home):
-        opencode = lumi_opencode(tmp_path)
+        opencode = anthropic_opencode(tmp_path)
         result = call(
             "register_hpc_mcp_server", str(tmp_path), "opencode",
             home=home, env={"HPC_MCP_COMMAND": "/bin/echo"},
@@ -393,7 +432,7 @@ class TestPreparation:
 
     def test_a_provider_key_from_a_variable_comes_from_a_file(self, tmp_path, home):
         opencode = tmp_path / "opencode.json"
-        shutil.copy(TEMPLATES / "lumi-opencode-aitta.json", opencode)
+        shutil.copy(TEMPLATES / "opencode-aitta.json", opencode)
         (tmp_path / ".hpc-assistant").mkdir()
         result = call("use_sandbox_api_key_file", str(tmp_path), home=home)
         assert result.returncode == 0, result.stderr
@@ -405,7 +444,7 @@ class TestPreparation:
         assert stat.S_IMODE(key.stat().st_mode) == 0o600
 
     def test_an_existing_key_is_kept(self, tmp_path, home):
-        shutil.copy(TEMPLATES / "lumi-opencode-aitta.json", tmp_path / "opencode.json")
+        shutil.copy(TEMPLATES / "opencode-aitta.json", tmp_path / "opencode.json")
         key = tmp_path / ".hpc-assistant" / "api-key"
         key.parent.mkdir()
         key.write_text("secret", encoding="utf-8")
@@ -433,12 +472,18 @@ def run_init(project: Path, home: Path, *extra: str, env: dict[str, str] | None 
         "HPC_ASSISTANT_ROOT": bash_path(REPO),
         # Drop inherited SANDBOX_BACKEND so selection tests are deterministic.
         "SANDBOX_BACKEND": "",
+        **loader_env(),
     }
     if env:
         merged.update(env)
+    # --remote-host lumi names only the SSH alias for local mode; it does not select a
+    # site, so this still resolves to the default site (lumi), whose site.conf declares
+    # aitta. Tests written against "the" policy mean the generic, no-backend one, so
+    # anthropic is pinned here unless a test asks for something else.
+    inference = () if "--inference" in extra else ("--inference", "anthropic")
     return subprocess.run(
         [
-            "bash", bash_path(INIT), "--local", *extra,
+            "bash", bash_path(INIT), "--local", *extra, *inference,
             "--remote-host", "lumi",
             "--remote-root", "/scratch/project_465000000/me/app",
             "--account", "project_465000000", "--no-save-config", "-d", bash_path(project),
@@ -466,6 +511,7 @@ class TestInitCommon:
                 "HOME": bash_path(home),
                 "HPC_ASSISTANT_ROOT": bash_path(REPO),
                 "SANDBOX_BACKEND": "",
+                **loader_env(),
             },
         )
         assert result.returncode != 0
@@ -523,7 +569,8 @@ class TestInitCommon:
             "--sandbox",
             "--sandbox-backend",
             "microsandbox",
-            env={"PATH": f"{bash_path(empty)}:/usr/bin:/bin", "SANDBOX_BACKEND": ""},
+            env={"PATH": f"{bash_path(empty)}:/usr/bin:/bin", "SANDBOX_BACKEND": "",
+                 **loader_env()},
         )
         assert result.returncode != 0
         assert "msb on PATH" in result.stderr
@@ -739,7 +786,7 @@ class TestBridgeLauncher:
             capture_output=True,
             text=True,
             check=False,
-            env={"PATH": "/usr/bin:/bin", "HOME": str(home), **env},
+            env={"PATH": "/usr/bin:/bin", "HOME": str(home), **loader_env(), **env},
         )
 
     def install(self, tmp_path: Path) -> tuple[Path, Path]:
@@ -804,5 +851,5 @@ class TestExcludes:
         # step by hand, so both are checked.
         sync = (TEMPLATES / "sync-to-remote.sh").read_text(encoding="utf-8")
         assert '".axis-sandbox.sb"' in sync
-        local = json.loads((TEMPLATES / "hpc-assistant-local.json").read_text(encoding="utf-8"))
+        local = load_local_mode_template()
         assert ".axis-sandbox.sb" in local["file_access"]["rsync"]["excludes"]

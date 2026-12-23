@@ -30,8 +30,10 @@ the cluster at all.
 
 - The cluster reachable over SSH from your machine, with your key already working.
 - `ssh` (OpenSSH 6.7 or newer, for connection multiplexing).
-- An agent framework installed locally: [OpenCode](https://opencode.ai) or
-  [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+- An agent framework installed locally: [OpenCode](https://opencode.ai),
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code), or
+  [Grok Build](https://grok.com/product/build) (3.23 or later, for the sandbox read
+  boundary).
 - A local clone of this repository, for `hpc-assistant-local-setup`.
 - Python 3.10 or newer, for the bridge that gives the agent its cluster tools. Nothing
   else: the setup script builds its own virtualenv, so `uv` and `pipx` are optional.
@@ -124,6 +126,9 @@ This writes into the project:
 | `.mcp.json` | Claude Code only: the bridge registration |
 | `.claude/settings.json` | Claude Code only: `permissions.ask` for every `hpc` MCP tool; reads outside the working directory are blocked |
 | `.opencode/skills/` or `.claude/skills/` | The site skills |
+| `.cursor/skills/`, `.cursor/mcp.json` | Grok Build only: the site skills, and the bridge (and a site's knowledge-base MCP) registered where Grok Build reads MCP servers |
+| `.cursor/hpc-assistant-install.json` | Grok Build only: which skills, servers, sandbox keys and guard file (`.cursor/hooks/hpc-guard.py`) init added, so teardown removes those and nothing of yours |
+| `.cursor/hooks.json`, `.cursor/hooks/hpc-guard.py`, `.cursor/sandbox.json`, `.cursor/permissions.json` | Grok Build, local mode only: the guard hooks, the sandbox settings and the Auto-review instructions described under [Grok Build](#grok-build) |
 
 Read `.hpc-assistant.json` before your first session. Its `limits` block is the policy
 boundary, and its `preamble` block is where you declare the modules and environment your
@@ -136,7 +141,8 @@ directories). Writes stay inside `remote.project_root`. Paths are checked as wri
 after following a symlink: use `/appl/local/containers/...`, not the `/pfs/lustrep3/...`
 target `readlink` prints. `site_info` lists the entries; do not guess one.
 
-`--inference anthropic|aitta|custom-openai` is chosen at init (default `anthropic`) and
+`--inference anthropic|aitta|custom-openai` is chosen at init (default: the site's
+`defaults.inference`) and
 written into the agent config. Re-run setup after pulling this repository to refresh the
 bridge; then quit the agent fully so it reloads `hpc-mcp`. `--reinstall` rebuilds the
 virtualenv from scratch.
@@ -297,6 +303,8 @@ because it would put every other bound out of reach.
 Refusals always name an alternative. That is not politeness: a bare refusal gets retried in
 a slightly different form, while a redirection actually changes what the model does next.
 
+### OpenCode and Claude Code: the permission overlay
+
 Alongside the bridge, the permission overlay adjusts four things.
 
 Every tool from the `hpc` MCP server requires approval (`hpc_*` in OpenCode,
@@ -325,6 +333,30 @@ Edits of `opencode.json`, `.hpc-assistant.json`, `AGENTS.md`, and `CLAUDE.md` ar
 denied. Those files are the policy; rewriting them from inside the session is how
 the bound disappears. Change them yourself, outside the assistant.
 
+### Grok Build
+
+Use `--framework grok-build`, open the project in Grok Build, and enable the `hpc`
+server. The `--inference` option does not apply for Grok Build, so select the
+model you want within the app. Prompts and code go to Grok Build's service.
+
+- In **Settings > Agents > Approvals & Execution**, choose **Allowlist** with an empty
+  MCP allowlist to get a prompt for every `hpc` call. Don't choose **Always run**.
+  Keep the command allowlist empty too, as allowlisted commands run outside the sandbox.
+- Set network access to **sandbox.json Only** to exclude Grok Build's default domains.
+  **Run Everything** bypasses the sandbox.
+
+Local setup adds a [guard for shell commands and file access](safety.md#local-mode-the-policy-boundary).
+If a broken guard blocks tools, rerun local setup from a terminal outside Grok Build.
+
+If an unrecorded, pre-existing skill has the same name as one bundled
+for your cluster, init warns and keeps it, even with `--force`. To install the
+bundled version, move the conflicting skill out of `.cursor/skills/` and rerun
+init. If it is an optional skill, remember to enable it on the rerun.
+
+Teardown doesn't restore previous sandbox settings. For older installs without a record,
+remove any leftover HPC skills and MCP entries by hand. Check `readBoundary` and
+`networkPolicy.default` in `.cursor/sandbox.json` too.
+
 ## Running the agent in a sandbox
 
 The permission overlay asks the agent to stay inside its bounds. With
@@ -346,8 +378,10 @@ outside the sandbox and is its only way to the cluster. See [SANDBOX.md](SANDBOX
 - **The agent's own file tools are unbounded inside the project.** `Read`, `Glob` and
   `Grep` are not shell commands and not MCP tools. Inside the working copy that is the
   point: the files are on local disk. Outside it they are denied. Bash `ls *` is
-  denied too, so it cannot replace a refused Read. A command that hides the path
-  inside a string (`python3 -c`) still falls through to the default bash `ask`.
+  denied too, so it cannot replace a refused Read, and a command that hides the path
+  inside a string (`python3 -c`) still falls through to the default bash `ask`. In
+  Grok Build the guard applies the same rules, with the allowlist caveat under
+  [Grok Build](#grok-build).
 - **`sacct` lags.** A job that has just finished can report `UNKNOWN` for a few seconds
   before accounting catches up. A single `squeue` plus `sacct` is enough to say so;
   do not wait in a loop to guess.

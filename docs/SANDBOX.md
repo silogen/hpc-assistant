@@ -20,6 +20,8 @@ You must choose the backend with `--sandbox-backend` or `SANDBOX_BACKEND` (`axis
 | Linux + MicroSandbox | `msb` on `PATH`; OpenCode at `~/.opencode/bin/opencode` (setup stages a guest copy) |
 | macOS + AXIS | `axis` on `PATH`; copy OpenCode outside `~` (Seatbelt cannot read home): `mkdir -p /Users/Shared/hpc-sandbox/bin && cp ~/.opencode/bin/opencode /Users/Shared/hpc-sandbox/bin/` |
 
+**OpenCode 2.x is required for the AXIS sandbox.**  Upgrade with `curl -fsSL https://opencode.ai/v2/install | bash`.
+
 
 ### 2. Create the project and run setup
 

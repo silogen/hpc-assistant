@@ -7,6 +7,9 @@
 !.env.example
 !.env.template
 !.env.sample
+# Parity fixtures record installer inputs in config.env form. They hold no secrets:
+# the accounts and hosts in them are placeholders. See tests/parity/parity.py.
+!tests/parity/fixtures/**/config.env
 
 # =============================================================================
 # Credentials, secrets, and keys
@@ -47,9 +50,12 @@ slurm-*.err
 # =============================================================================
 # Agent framework generated files (rendered from setup/templates/ by setup.sh)
 # =============================================================================
-# Claude Code — logs only; settings.json and skills/ are committed
-.claude/logs/
-.claude/skills/
+# Claude Code — logs only; settings.json and skills/ are committed.
+# Anchored to the repo root: these ignore what an install writes when the root is used
+# as a project directory, not every such file anywhere. Unanchored, they also swallowed
+# the recorded parity baselines under tests/parity/fixtures/*/installed/.
+/.claude/logs/
+/.claude/skills/
 
 # GEAK runtime files copied to project root by setup.sh (sources live in geak/)
 geak-output/
@@ -63,10 +69,11 @@ geak-output/
 /.claude/agents/
 /.claude/hooks/
 
-# OpenCode — config files rendered at install time; skills/ installed by setup.sh
-.opencode/
-opencode.json
-AGENTS.md
+# OpenCode — config files rendered at install time; skills/ installed by setup.sh.
+# Root-anchored for the same reason as the Claude Code block above.
+/.opencode/
+/opencode.json
+/AGENTS.md
 
 # Local mode — rendered into a project directory by hpc-assistant-init --local
 /.hpc-assistant.json
@@ -147,8 +154,12 @@ pnpm-debug.log*
 *.iws
 *.ipr
 
-# Cursor
+# Grok Build
 .cursor/
+# Parity snapshots of what init writes for Grok Build are tracked like the other
+# frameworks'.
+!tests/parity/fixtures/*/installed/.cursor/
+!tests/parity/fixtures/*/installed/.cursor/**
 
 # Sublime Text
 *.sublime-project

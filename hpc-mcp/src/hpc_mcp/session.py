@@ -16,6 +16,7 @@ from .config import Config
 from .errors import RemoteCommandError
 from .policy import Decision, Policy, quote_argv
 from .preamble import build_script
+from .schedulers import SchedulerBackend, build_scheduler
 from .transport.base import CommandResult, Transport
 
 
@@ -36,10 +37,19 @@ class Outcome:
 
 
 class Session:
-    def __init__(self, config: Config, policy: Policy, transport: Transport) -> None:
+    def __init__(
+        self,
+        config: Config,
+        policy: Policy,
+        transport: Transport,
+        scheduler: SchedulerBackend | None = None,
+    ) -> None:
         self.config = config
         self.policy = policy
         self.transport = transport
+        # From the site, like the transport. Defaulted so a caller that predates the
+        # seam still gets the behaviour it had.
+        self.scheduler = scheduler or build_scheduler(config.scheduler_backend)
 
     # ── Startup ──────────────────────────────────────────────────────────────────
 

@@ -17,21 +17,29 @@ directory). Does not start services or prompt for API tokens.
 Options:
   -d, --dir DIR           Project directory (default: $PWD)
   -f, --force             Overwrite existing AGENTS.md / opencode.json / CLAUDE.md
-  --framework NAME        opencode (default) or claude-code
-  --inference NAME        anthropic (default), aitta, or custom-openai. Applies
-                          to both frameworks. With claude-code, aitta and
-                          custom-openai need the LiteLLM proxy SIF; see
-                          --sif-path.
+  --render                Render the agent config from templates instead of copying
+                          the finished files this site ships. Use when you want the
+                          endpoint and model you asked for rather than the site's
+                          baked-in ones.
+  --framework NAME        opencode (default), claude-code, or grok-build
+  --inference NAME        anthropic, aitta, or custom-openai. Defaults to the
+                          site's defaults.inference. Applies
+                          to opencode and claude-code. With claude-code, aitta
+                          and custom-openai need the LiteLLM proxy SIF; see
+                          --sif-path. Not for grok-build, which uses the models
+                          selected in Grok Build.
   --api-base URL          Base URL of your OpenAI-compatible endpoint
                           (custom-openai only), e.g. http://localhost:8000/v1
   --model ID              Model id served by that endpoint (custom-openai only)
   --sif-path PATH         Path to aitta-proxy.sif (claude-code + aitta or
                           custom-openai only).
-  --site NAME             HPC site: LUMI (default) or FRONTIER. When
-                          HPC_ASSISTANT_SITE is set (the Frontier module sets
-                          it), that value is the default.
-  --with-skill NAME       Opt in to an optional skill (repeatable). Currently:
-                          geak-optimization
+  --site NAME|PATH        Which cluster. A bare name is looked up in sites/;
+                          a value containing a / is a path to a site directory
+                          anywhere on disk, which is how a private site is used.
+                          Defaults to $HPC_ASSISTANT_SITE, which each site's
+                          modulefile sets. See docs/private-sites.md.
+  --with-skill NAME       Opt in to an optional skill (repeatable). Which skills
+                          are optional is declared by the site.
   --no-optional-skills    Do not install optional skills (overrides a saved list)
   --no-save-config        Do not write ~/.config/hpc-assistant/config.env
   -h, --help              Show this help
@@ -43,7 +51,8 @@ Local mode (agent runs on your own machine, cluster reached over SSH):
                           and raw ssh/scp/rsync, and denies local paths outside
                           the project. See docs/LOCAL-MODE.md.
   --remote-host ALIAS     SSH host alias for the cluster, as defined in
-                          ~/.ssh/config (default: lumi). Must be an alias, not a
+                          ~/.ssh/config. Defaults to the site's declared
+                          local_mode.remote_host. Must be an alias, not a
                           user@hostname — that is what keeps credentials out of
                           the assistant entirely.
   --remote-root PATH      Project directory on the cluster, e.g.
@@ -52,7 +61,8 @@ Local mode (agent runs on your own machine, cluster reached over SSH):
   --account NAME          Slurm account to bill jobs to, e.g. project_465000000
   --file-access MODE      How files are shared with the cluster. Only rsync is
                           supported; see docs/LOCAL-MODE.md.
-  --partition NAME        Default Slurm partition (default: small-g)
+  --partition NAME        Default Slurm partition. Defaults to the site's
+                          declared cluster.partition.
   --sandbox               With --local and OpenCode: prepare the project for a
                           sandbox backend. Requires --sandbox-backend or
                           SANDBOX_BACKEND (axis|microsandbox). No OS default.
@@ -92,7 +102,7 @@ Examples:
   hpc-assistant-init --with-skill geak-optimization
   # Frontier: skills plus a local ChromaDB of the Frontier User Guide.
   # Pull build-db.sif and chroma-mcp.sif once; init builds the index.
-  # Also the default after `module load hpc-assistant/1.0-frontier`.
+  # Also the default after loading Frontier's hpc-assistant module.
   hpc-assistant-init --site FRONTIER
 EOF
 }
@@ -101,12 +111,29 @@ HPC_ASSISTANT_ROOT="${HPC_ASSISTANT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.
 PROJECT_TARGET="${PWD}"
 FORCE_CONFIG_OVERWRITE=false
 AGENT_FRAMEWORK="opencode"
-INFERENCE_BACKEND="anthropic"
+# Empty until --site has been read: the site declares what it offers as a
+# default, and an explicit --inference must still win over it.
+INFERENCE_BACKEND="${INFERENCE_BACKEND:-}"
 AITTA_PROXY_SIF="${AITTA_PROXY_SIF:-}"
 CUSTOM_API_BASE="${CUSTOM_API_BASE:-}"
 CUSTOM_MODEL="${CUSTOM_MODEL:-}"
-HPC_SITE="$(printf '%s' "${HPC_ASSISTANT_SITE:-LUMI}" | tr '[:lower:]' '[:upper:]')"
+# A site name or a path to a site directory. The uppercasing this used to do was
+# invisible while sites lived in a case statement, but a name is now a directory
+# lookup: folding case would force uppercase directory names and mangle any path or
+# hyphenated value.
+HPC_SITE="${HPC_ASSISTANT_SITE:-lumi}"
+# Two questions that used to share one flag.
+#
+# USE_DEFAULTS suppresses the wizard's prompts. init never prompts, so it is true here
+# and the wizard sets its own.
+#
+# USE_SITE_FILES decides whether a site's finished files are copied or the templates
+# are rendered. It was the same flag, which meant a site shipping finished files could
+# never also offer interactive setup — and because init hardcoded the flag with no way
+# to change it, --inference aitta could not change the model: the canned file always
+# won, and its baked model was not the one the wizard advertised.
 USE_DEFAULTS=true
+USE_SITE_FILES=true
 KB_BACKEND="remote-mcp"
 SAVE_CONFIG=true
 LOCAL_MODE=false
@@ -120,12 +147,19 @@ SSHFS_MOUNTPOINT="${SSHFS_MOUNTPOINT:-}"
 DEFAULT_PARTITION="${DEFAULT_PARTITION:-}"
 CLEAR_OPTIONAL_SKILLS=false
 WITH_OPTIONAL_SKILLS=()
+# The last inference flag seen, so a framework that has no inference choice can say
+# which one it is refusing.
+INFERENCE_OPTION=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -d|--dir)
       PROJECT_TARGET="$2"
       shift 2
+      ;;
+    --render)
+      USE_SITE_FILES=false
+      shift
       ;;
     -f|--force)
       FORCE_CONFIG_OVERWRITE=true
@@ -137,22 +171,26 @@ while [[ $# -gt 0 ]]; do
       ;;
     --inference)
       INFERENCE_BACKEND="$2"
+      INFERENCE_OPTION="$1"
       shift 2
       ;;
     --api-base)
       CUSTOM_API_BASE="$2"
+      INFERENCE_OPTION="$1"
       shift 2
       ;;
     --model)
       CUSTOM_MODEL="$2"
+      INFERENCE_OPTION="$1"
       shift 2
       ;;
     --sif-path)
       AITTA_PROXY_SIF="$2"
+      INFERENCE_OPTION="$1"
       shift 2
       ;;
     --site)
-      HPC_SITE="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
+      HPC_SITE="$2"
       shift 2
       ;;
     --local)
@@ -232,9 +270,10 @@ PROJECT_TARGET="$(cd "$PROJECT_TARGET" && pwd)"
 export HPC_ASSISTANT_ROOT
 export PROJECT_DIR="$HPC_ASSISTANT_ROOT"
 export SETUP_DIR="$HPC_ASSISTANT_ROOT/setup"
-export SKILLS_DIR="$HPC_ASSISTANT_ROOT/skills"
+export SITES_DIR="$HPC_ASSISTANT_ROOT/sites"
 export FORCE_CONFIG_OVERWRITE
 export USE_DEFAULTS
+export USE_SITE_FILES
 export KB_BACKEND
 export INFERENCE_BACKEND
 export AGENT_FRAMEWORK
@@ -255,25 +294,83 @@ export DEFAULT_PARTITION
 # shellcheck source=../setup/config.sh
 source "$SETUP_DIR/config.sh"
 
-case "$INFERENCE_BACKEND" in
-  anthropic|aitta) ;;
-  custom-openai)
-    if [[ -z "$CUSTOM_API_BASE" || -z "$CUSTOM_MODEL" ]]; then
-      echo "ERROR: --inference custom-openai requires --api-base and --model" >&2
-      echo "       (or the CUSTOM_API_BASE / CUSTOM_MODEL environment variables)." >&2
-      exit 1
-    fi
-    ;;
-  *)
-    echo "ERROR: Unknown inference backend: $INFERENCE_BACKEND" >&2
-    echo "       Expected: anthropic, aitta, or custom-openai" >&2
-    exit 1
-    ;;
-esac
+framework_check_options || exit 1
 
 get_site_config "$HPC_SITE"
 
+# The site's default, when the user did not ask for one. Inference is a user choice
+# (DESIGN-v4 §9), so this is a default the site offers rather than a pin — unlike
+# knowledge_base.kind, which a site does pin. Before this, init hardcoded anthropic
+# and never read the site, so `hpc-assistant-init --site lumi` configured anthropic
+# while LUMI declared aitta, and init's own quickstart told the user to export an
+# AITTA_TOKEN that nothing would read.
+if framework_assign_own_inference; then
+  # This framework picks its own model, so the site's default and its endpoint do
+  # not apply.
+  :
+elif [[ -z "$INFERENCE_BACKEND" ]]; then
+  INFERENCE_BACKEND="${SITE_DEFAULT_INFERENCE:-anthropic}"
+fi
+export INFERENCE_BACKEND
+
+# The endpoint and model that backend should use here. Without this the renderer falls
+# back to its own literals, so a site declaring defaults.inference.api_base and .model
+# had both discarded and got CSC's Aitta URL and LUMI's model written into its
+# opencode.json. The wizard already resolved these; the non-interactive path did not.
+#
+# Only fills what the caller left unset, so --api-base and --model still win.
+if ! framework_brings_own_models && inference_defaults "$INFERENCE_BACKEND"; then
+  case "$INFERENCE_BACKEND" in
+    aitta)
+      AITTA_API_BASE="${AITTA_API_BASE:-$INF_API_BASE}"
+      TARGET_MODEL="${TARGET_MODEL:-$INF_MODEL}"
+      PROXY_PORT="${PROXY_PORT:-$INF_PROXY_PORT}"
+      export AITTA_API_BASE TARGET_MODEL PROXY_PORT
+      ;;
+    anthropic)
+      ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-$INF_MODEL}"
+      export ANTHROPIC_MODEL
+      ;;
+    custom-openai)
+      CUSTOM_API_BASE="${CUSTOM_API_BASE:-$INF_API_BASE}"
+      CUSTOM_MODEL="${CUSTOM_MODEL:-$INF_MODEL}"
+      PROXY_PORT="${PROXY_PORT:-$INF_PROXY_PORT}"
+      export CUSTOM_API_BASE CUSTOM_MODEL PROXY_PORT
+      ;;
+  esac
+fi
+
+if ! framework_brings_own_models; then
+  case "$INFERENCE_BACKEND" in
+    anthropic|aitta) ;;
+    custom-openai)
+      if [[ -z "$CUSTOM_API_BASE" || -z "$CUSTOM_MODEL" ]]; then
+        echo "ERROR: --inference custom-openai requires --api-base and --model" >&2
+        echo "       (or the CUSTOM_API_BASE / CUSTOM_MODEL environment variables)." >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "ERROR: unknown inference backend: $INFERENCE_BACKEND" >&2
+      echo "       Expected: anthropic, aitta, or custom-openai." >&2
+      echo "       A site offers its default as defaults.inference in site.conf." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 if [[ "$LOCAL_MODE" == "true" ]]; then
+  # Placement is a site property. Not every centre permits an agent reaching in from
+  # a laptop, and a site that does not say so has been refusing by documentation
+  # only — until now --local --site frontier succeeded and wrote a working-looking
+  # bridge policy.
+  if [[ "${SITE_LOCAL_MODE_SUPPORTED:-true}" == "false" ]]; then
+    echo "ERROR: ${SITE_DISPLAY_NAME:-$HPC_SITE} does not permit local mode." >&2
+    echo "       The agent must run on the cluster itself there. Re-run without" >&2
+    echo "       --local, from a project directory on the cluster." >&2
+    exit 1
+  fi
+
   local_mode_defaults
   validate_file_access_mode "$FILE_ACCESS_MODE" || exit 1
 
@@ -292,7 +389,8 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
       exit 1
       ;;
   esac
-  if [[ -z "$SLURM_ACCOUNT" ]]; then
+  # A cluster with no accounts says so; the warning would be wrong there.
+  if [[ -z "$SLURM_ACCOUNT" && "${SITE_LOCAL_ACCOUNT_REQUIRED:-true}" != "false" ]]; then
     echo "WARNING: no --account given; job submission will need one. Add it to" >&2
     echo "         .hpc-assistant.json under remote.account before submitting." >&2
     echo "" >&2
@@ -396,7 +494,9 @@ fi
 echo "HPC Assistant — project init"
 echo "  Install root : $HPC_ASSISTANT_ROOT"
 echo "  Project dir    : $PROJECT_TARGET"
-echo "  Site           : $HPC_SITE"
+# The site's own name, not whatever was typed to reach it: --site with a path
+# would otherwise print the whole path here.
+echo "  Site           : ${SITE_DISPLAY_NAME:-$HPC_SITE}"
 echo "  Placement      : $([[ "$LOCAL_MODE" == "true" ]] && echo "local (cluster over SSH)" || echo "on-cluster")"
 if [[ "$LOCAL_MODE" == "true" ]]; then
   echo "  Remote host    : $REMOTE_HOST"
@@ -420,7 +520,7 @@ if [[ "$LOCAL_MODE" == "true" ]]; then
 fi
 echo "  Framework      : $AGENT_FRAMEWORK"
 echo "  Knowledge base : $KB_BACKEND"
-echo "  Inference      : $INFERENCE_BACKEND"
+echo "  Inference      : $(inference_summary)"
 echo "  Optional skills: ${ENABLED_OPTIONAL_SKILLS:-none}"
 if [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
   echo "  Endpoint       : $CUSTOM_API_BASE"
@@ -431,37 +531,21 @@ if uses_litellm_proxy; then
 fi
 echo ""
 
-if uses_litellm_proxy; then
-  echo "WARNING: Claude Code + $INFERENCE_BACKEND requires the LiteLLM proxy (aitta-proxy.sif)."
-  echo "         OpenCode talks to OpenAI-compatible endpoints directly, but Claude"
-  echo "         Code only speaks the Anthropic API, so requests must go through the proxy."
-  if [[ ! -f "$AITTA_PROXY_SIF" ]]; then
-    echo "         SIF not found at: $AITTA_PROXY_SIF"
-    echo "         Build/pull it (see README) or pass --sif-path, then run:"
-    echo "             bash $SETUP_DIR/setup.sh     # save endpoint credentials"
-    echo "             bash $SETUP_DIR/launch.sh    # starts the proxy + Claude Code"
-  fi
-  echo ""
-fi
+framework_warn
 
-if [[ "$KB_BACKEND" == "local-chroma" && "$LOCAL_MODE" != "true" ]]; then
+# HPC_ASSISTANT_SKIP_KB=1 skips building the index. It exists for the parity harness:
+# a local-chroma site needs Singularity, and this step runs before any project file is
+# written and exits on failure, so without the escape a site pinned to local-chroma
+# (Frontier) cannot have its installer output recorded anywhere but the cluster itself.
+# It changes nothing when unset.
+if uses_local_chroma && [[ "$LOCAL_MODE" != "true" \
+      && "${HPC_ASSISTANT_SKIP_KB:-}" != "1" ]]; then
   echo "── Local Chroma knowledge base ──"
   ensure_local_chroma_kb || exit 1
   echo ""
 fi
 
-case "$AGENT_FRAMEWORK" in
-  opencode)
-    configure_opencode_project "$PROJECT_TARGET"
-    ;;
-  claude-code)
-    configure_claude_code_project "$PROJECT_TARGET"
-    ;;
-  *)
-    echo "ERROR: Unsupported framework: $AGENT_FRAMEWORK" >&2
-    exit 1
-    ;;
-esac
+configure_agent_project "$PROJECT_TARGET"
 
 if [[ "$LOCAL_MODE" == "true" ]]; then
   configure_local_project "$PROJECT_TARGET"
@@ -476,37 +560,10 @@ fi
 echo ""
 echo "Next steps:"
 echo "  cd $PROJECT_TARGET"
-next_steps="$AGENT_FRAMEWORK"
-if [[ "$SANDBOX_MODE" == "true" ]]; then
-  # A sandboxed session is started differently; its steps follow the local-mode ones.
-  next_steps="sandbox"
+# A sandboxed session is started differently; its steps follow the local-mode ones.
+if [[ "$SANDBOX_MODE" != "true" ]]; then
+  framework_next_steps init "$PROJECT_TARGET"
 fi
-case "$next_steps" in
-  sandbox)
-    ;;
-  opencode)
-    if [[ "$INFERENCE_BACKEND" == "aitta" ]]; then
-      echo "  export AITTA_TOKEN=<your-token>"
-      echo "  opencode    # or: bash $SETUP_DIR/launch.sh (after saving credentials via setup.sh)"
-    elif [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
-      echo "  export CUSTOM_API_KEY=<your-key>   # skip if your endpoint ignores it"
-      echo "  opencode    # endpoint + model are baked into opencode.json"
-    else
-      echo "  export ANTHROPIC_API_KEY=<your-key>"
-      echo "  opencode"
-    fi
-    ;;
-  claude-code)
-    if uses_litellm_proxy; then
-      echo "  # Claude Code + $INFERENCE_BACKEND runs through the LiteLLM proxy; launch.sh starts it."
-      echo "  bash $SETUP_DIR/setup.sh     # one-time: pull aitta-proxy.sif + save credentials"
-      echo "  bash $SETUP_DIR/launch.sh    # starts the proxy (hosted_vllm) + Claude Code"
-    else
-      echo "  export ANTHROPIC_API_KEY=<your-key>"
-      echo "  claude    # or: bash $SETUP_DIR/launch.sh (after saving credentials via setup.sh)"
-    fi
-    ;;
-esac
 
 if [[ "$LOCAL_MODE" == "true" ]]; then
   echo ""

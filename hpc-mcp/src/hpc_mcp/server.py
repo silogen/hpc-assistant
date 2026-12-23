@@ -14,7 +14,8 @@ from .config import Config, load_config
 from .policy import Policy
 from .session import Session
 from .tools import files, jobs, shell, site, slurm
-from .transport import LocalTransport, SSHTransport
+from .transport import LocalTransport
+from .transport.factory import build_transport
 from .transport.base import Transport
 
 INSTRUCTIONS = """\
@@ -47,7 +48,11 @@ def build_server(
     """Assemble the server. Returns the session too, so callers can close the connection."""
     resolved_config = config or load_config(config_path)
     policy = Policy(resolved_config)
-    resolved_transport = transport or SSHTransport(resolved_config.remote.host)
+    # From the site, not from a flag. An explicit transport argument still wins, so
+    # tests can inject a recording one.
+    resolved_transport = transport or build_transport(
+        resolved_config.transport, host=resolved_config.remote.host
+    )
     session = Session(resolved_config, policy, resolved_transport)
 
     server = MCPServer(
@@ -66,6 +71,6 @@ def build_local_server(
 ) -> tuple[MCPServer, Session]:
     """Assemble a server for an agent that is already running on a cluster node."""
     resolved_config = load_config(config_path)
-    return build_server(
-        resolved_config, transport=LocalTransport()
-    )
+    # Overrides whatever the site declares: the caller has asserted the agent is
+    # already on a cluster node, which no config file can know.
+    return build_server(resolved_config, transport=LocalTransport())

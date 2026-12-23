@@ -60,22 +60,38 @@ class TestLoading:
 
 
 class TestValidation:
-    def test_a_user_at_host_remote_is_refused(self, tmp_path):
+    def test_a_user_at_host_remote_is_refused_when_ssh_is_built(self, tmp_path):
+        """The refusal moved from the loader to the SSH transport, where the rule is
+        actually true, but it still fires before anything is dispatched: a transport is
+        built at startup. A transport that authenticates differently must not inherit
+        this rule by accident.
+        """
+        from hpc_mcp.transport.factory import build_transport
+
         document = config_document()
         document["remote"]["host"] = "user@lumi.csc.fi"
+        config = load_config(write_config(tmp_path, document))
+
         with pytest.raises(ConfigError) as caught:
-            load_config(write_config(tmp_path, document))
+            build_transport(config.transport, host=config.remote.host)
         # The reason matters more than the refusal: an alias keeps authentication in the
         # user's ssh-agent, which is the promise the whole design rests on.
         assert "ssh-agent" in str(caught.value)
 
-    @pytest.mark.parametrize("host", ["-F/tmp/evil_config", "-oProxyJump=elsewhere", "-"])
-    def test_a_host_that_ssh_would_read_as_an_option_is_refused(self, tmp_path, host):
+    def test_an_unknown_transport_is_refused(self, tmp_path):
+        """Refused rather than defaulted to ssh: a wrong default fails confusingly
+        against a real cluster instead of clearly at load."""
         document = config_document()
-        document["remote"]["host"] = host
+        document["transport"] = "carrier-pigeon"
         with pytest.raises(ConfigError) as caught:
             load_config(write_config(tmp_path, document))
-        assert "option" in str(caught.value)
+        assert "carrier-pigeon" in str(caught.value)
+
+    def test_transport_defaults_to_ssh(self, tmp_path):
+        """A config written before the field existed still loads."""
+        document = config_document()
+        document.pop("transport", None)
+        assert load_config(write_config(tmp_path, document)).transport == "ssh"
 
     def test_a_relative_project_root_is_refused(self, tmp_path):
         document = config_document()

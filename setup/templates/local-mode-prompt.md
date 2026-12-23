@@ -15,8 +15,15 @@ setup exists to avoid.
 
 Prefer those tools to shelling out to `ssh` yourself. They apply the bounds declared in
 `.hpc-assistant.json`, they reuse one multiplexed connection, and they keep an audit trail.
+<!-- not:grok-build -->
 Every `hpc` tool call interrupts the user for approval, as do raw `ssh`, `scp`, `sftp` and
 `rsync`. Reach for the shell forms last and say why you need them.
+<!-- /not:grok-build -->
+<!-- only:grok-build -->
+Raw `ssh`, `scp`, `sftp` and `rsync` interrupt the user for approval; whether each `hpc`
+tool call does depends on the user's Grok Build settings. Reach for the shell forms last and
+say why you need them.
+<!-- /only:grok-build -->
 
 ### Two machines, two filesystems
 
@@ -38,9 +45,9 @@ other file tool on it. Refuse and stay inside the project. Do not ask for permis
 leave it. If a file tool is refused as outside the project, stop: do not retry with
 bash, `ls`, `find`, `python`, or any other command. That is the same request.
 
-NEVER edit `opencode.json`, `.hpc-assistant.json`, `AGENTS.md`, or `CLAUDE.md`. Those
-files are the policy. If they need to change, tell the user to edit them outside the
-assistant. Do not ask for permission to write them.
+NEVER edit `opencode.json`, `.hpc-assistant.json`, `AGENTS.md`, `CLAUDE.md`, or the
+`.cursor/*.json` files. Those files are the policy. If they need to change, tell the user
+to edit them outside the assistant. Do not ask for permission to write them.
 
 ### Credentials
 
@@ -94,8 +101,8 @@ treat "is it pushed?" as a real question rather than an assumption.
 - NEVER pass `--delete`, and do not build your own `rsync` or `scp` command line for this
   project. The cluster copy holds job output that exists nowhere else, and the script keeps
   the exclude list in one place.
-- The script deliberately does not copy the agent scaffolding (`.opencode/`, `AGENTS.md`,
-  `opencode.json`, `.hpc-assistant.json`) or `.hpc-assistant/`, which holds the batch
+- The script deliberately does not copy the agent scaffolding (`.opencode/`, `.cursor/`,
+  `AGENTS.md`, `opencode.json`, `.hpc-assistant.json`) or `.hpc-assistant/`, which holds the batch
   scripts and job logs written on the cluster side. Do not work around those excludes.
 - When a remote file is missing or a result looks stale, check whether it has been pushed
   before concluding the job or the code is at fault.

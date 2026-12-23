@@ -12,8 +12,8 @@
     "project_root": "{{REMOTE_ROOT}}",
     "account": "{{SLURM_ACCOUNT}}",
 
-    "_comment_readable_paths": "Directories outside project_root the assistant may READ. Sites keep shared software outside any one project, and without this the assistant cannot use it: a job that runs `singularity exec` on a site image needs that image's directory listed here. Reads only — writes stay inside project_root, so this does not widen what the assistant can damage. Both LUMI container collections are listed: /appl/local/containers holds the general images (PyTorch, JAX), and /appl/local/laifs/containers holds the LUMI AI Factory multitorch stack that the slurm skill's examples reference.",
-    "readable_paths": ["/appl/local/containers", "/appl/local/laifs/containers"]
+    "_comment_readable_paths": "Directories outside project_root the assistant may READ. Sites keep shared software outside any one project, and without this the assistant cannot use it: a job that runs `singularity exec` on a site image needs that image's directory listed here. Reads only — writes stay inside project_root, so this does not widen what the assistant can damage. Rendered from this site's local_mode.readable_path entries.",
+    "readable_paths": {{READABLE_PATHS}}
   },
 
   "slurm": {
@@ -21,23 +21,30 @@
     "default_partition": "{{DEFAULT_PARTITION}}",
     "default_time": "00:30:00",
     "default_nodes": 1,
-    "default_gpus_per_node": 1,
+    "default_gpus_per_node": {{GPUS_PER_NODE}},
     "extra_directives": []
   },
 
-  "_comment_login_commands": "Site-specific CLI tools allowed on the login node in addition to the generic Unix and Slurm set. Replace these when you are not on LUMI.",
-  "login_commands": ["lumi-allocations", "lumi-quota", "lumi-workspaces"],
-  "_comment_env_probes": "Environment variables site_info reports after the preamble. CUDA sites should list CUDA_HOME instead of, or as well as, ROCM_PATH.",
-  "env_probes": ["ROCM_PATH"],
+  "_comment_login_commands": "Site-specific CLI tools allowed on the login node in addition to the generic Unix and Slurm set. Rendered from this site's local_mode.login_command entries.",
+  "login_commands": {{LOGIN_COMMANDS}},
+  "_comment_env_probes": "Environment variables site_info reports after the preamble. Rendered from this site's local_mode.env_probe entries; a CUDA site would list CUDA_HOME rather than ROCM_PATH.",
+  "env_probes": {{ENV_PROBES}},
+  "_comment_scheduler": "Which scheduler this cluster runs and the client commands it offers. The backend selects how the bridge builds and parses each operation; an unknown name is refused rather than defaulted to Slurm, because driving another scheduler with Slurm's commands fails confusingly on the cluster.",
+  "scheduler": {
+    "backend": "{{SCHEDULER_BACKEND}}",
+    "commands": {{SCHEDULER_COMMANDS}}
+  },
+  "_comment_transport": "How a command reaches the cluster. ssh uses the user's own client and host alias; local runs it here, for an agent already on a cluster node.",
+  "transport": "{{TRANSPORT}}",
 
   "preamble": {
     "_comment": "A non-interactive SSH session has no `module` command in PATH and no shell profile applied, so the environment must be declared rather than remembered. These entries are rendered into every dispatched command, in this order: modules, then env, then commands. Declare only what the project needs: `module load` is the slowest line here, measured at 1 to 2.5 seconds per command on LUMI, and it is paid every time.",
-    "modules": [],
-    "env": {},
-    "commands": [],
+    "modules": {{PREAMBLE_MODULES}},
+    "env": {{PREAMBLE_ENV}},
+    "commands": {{PREAMBLE_COMMANDS}},
 
-    "_comment_apply_to_scheduler": "Scheduler clients (squeue, sinfo, sacct, sbatch) live in the default PATH at every site we know of, so the preamble is skipped for them — which is most of an assistant's remote calls. Set this to true only if `squeue` on your cluster needs a module first.",
-    "apply_to_scheduler": false
+    "_comment_apply_to_scheduler": "Scheduler clients (squeue, sinfo, sacct, sbatch) live in the default PATH at every site we know of, so the preamble is skipped for them — which is most of an assistant's remote calls. A site sets preamble.apply_to_scheduler when `squeue` there needs a module first.",
+    "apply_to_scheduler": {{PREAMBLE_APPLY_TO_SCHEDULER}}
   },
 
   "file_access": {
@@ -61,6 +68,7 @@
         "slurm-*.err",
         ".opencode/",
         ".claude/",
+        ".cursor/",
         "AGENTS.md",
         "CLAUDE.md",
         "opencode.json",

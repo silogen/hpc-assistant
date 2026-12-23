@@ -4,11 +4,68 @@
 # SPDX-License-Identifier: MIT
 #
 # Shared configuration for HPC Assistant setup and launch scripts.
-# Sourced by setup.sh and launch.sh — do not execute directly.
+# Sourced by setup.sh, launch.sh, teardown.sh and hpc-assistant-init — do not
+# execute directly. Each framework's install, launch and teardown is a file in
+# frameworks/, sourced at the bottom of this file. Adding a framework is a new
+# file there, a line in framework_menu_entries, and one arm in each dispatcher
+# at the bottom of this file. setup.sh does not name frameworks: it asks those
+# dispatchers whether the choice brings its own models and whether an
+# OpenAI-compatible endpoint needs the LiteLLM proxy.
 
 PROJECT_DIR="${PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SETUP_DIR="${SETUP_DIR:-$PROJECT_DIR/setup}"
-SKILLS_DIR="${SKILLS_DIR:-$PROJECT_DIR/skills}"
+SITES_DIR="${SITES_DIR:-$PROJECT_DIR/sites}"
+
+# A site's directory, from either a name or a path.
+#
+# The rule is whether the value contains a '/'. With one it is a path to a site
+# directory and is used as given; without one it is a name looked up in the sites
+# directory shipped with this installation. To use a site directory in the current
+# directory, write ./acme — the ./ is what makes it a path.
+#
+# One concept, not two: a "sites root" is how people organise private sites, and does
+# not need to be something the tool resolves.
+#
+# Names are matched case-insensitively against the directories on disk, so a user or a
+# modulefile carrying FRONTIER still finds sites/frontier. Paths are used verbatim,
+# because a filesystem path is not ours to fold.
+site_dir() {
+  local value="${1:-${HPC_SITE:-lumi}}"
+
+  if [[ "$value" == */* ]]; then
+    # Absolute, because this value is saved to config.env and read back from
+    # wherever the user happens to be next. ./acme resolved to itself, so a later
+    # load_config from another directory could not find the site. Fall back to the
+    # literal value when it does not exist, so the caller reports the missing
+    # directory rather than this function failing silently.
+    ( cd "$value" 2>/dev/null && pwd ) || printf '%s' "$value"
+    return 0
+  fi
+
+  local exact="$SITES_DIR/$value"
+  if [[ -d "$exact" ]]; then
+    printf '%s' "$exact"
+    return 0
+  fi
+
+  local lower candidate
+  lower="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+  candidate="$SITES_DIR/$lower"
+  if [[ -d "$candidate" ]]; then
+    printf '%s' "$candidate"
+    return 0
+  fi
+
+  # Report the path we looked for rather than succeeding with one that is not there;
+  # read_site_config names the missing directory in its error.
+  printf '%s' "$exact"
+}
+
+# Where this site's skills live. Each site owns every skill it installs, including its
+# own copy of one another site also has; there is no shared directory to fall back to.
+site_skills_dir() {
+  printf '%s/skills' "$(site_dir "$@")"
+}
 
 # The MCP bridge must resolve from this file's location, not $PROJECT_DIR, because
 # hpc-assistant-init installs into an arbitrary project directory.
@@ -21,8 +78,17 @@ LOG_DIR="$CONFIG_DIR/logs"
 
 DEFAULT_DATA_DIR="$HOME/.local/share/hpc-assistant"
 DEFAULT_SIF_DIR="$DEFAULT_DATA_DIR/sif"
-DEFAULT_CHROMA_DATA_DIR="$DEFAULT_DATA_DIR/chroma_data"
-DEFAULT_DOCS_DIR="$DEFAULT_DATA_DIR/docs"
+# Namespaced by site. Shared, these made a second site silently reuse the first
+# site's index: ensure_local_chroma_kb returns early when the data directory is
+# non-empty, so a Frontier project would answer LUMI documentation and look fine.
+# Resolved late, because the site is not known when this file is sourced.
+site_chroma_data_dir() { printf '%s/chroma_data/%s' "$DEFAULT_DATA_DIR" "$(site_slug)"; }
+site_docs_dir()        { printf '%s/docs/%s'        "$DEFAULT_DATA_DIR" "$(site_slug)"; }
+
+# Lower-cased site name, safe as a directory component.
+site_slug() {
+  printf '%s' "${SITE_NAME:-${HPC_SITE:-unknown}}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-'
+}
 
 CONTAINER_CHROMA_MOUNT="/workspace/chroma_data"
 CONTAINER_DOCS_MOUNT="/workspace/docs"
@@ -45,70 +111,32 @@ detect_container_runtime() {
 }
 
 # ── HPC site configuration ───────────────────────────────────────────────────
-# Sets: SITE_DOCS_REPO, SITE_DOCS_SUBPATH, SITE_DOCS_GLOB, SITE_DOCS_FILE_TYPE,
-#       SITE_COLLECTION, SITE_SKILLS, SITE_OPTIONAL_SKILLS, SITE_SLURM_SKILL,
-#       SITE_DEFAULT_INFERENCE, and (optionally) SITE_HAS_REMOTE_MCP,
-#       SITE_REMOTE_MCP_*, SITE_KB_BACKEND.
-# SITE_KB_BACKEND, when set, is the only knowledge-base choice for that site and
-# is written to KB_BACKEND. An empty SITE_KB_BACKEND leaves KB_BACKEND to the caller.
-# SITE_DEFAULT_INFERENCE is what "use these defaults" selects: aitta or anthropic.
+# A site is a directory under sites/, holding its own site.conf, the files it ships,
+# its modulefile and every skill it installs. setup/site_config.sh reads that file and
+# assigns the SITE_* variables below; this function is the thin wrapper that resolves
+# a site name or path to a directory first.
+#
+# Sets: SITE_NAME, SITE_SKILLS, SITE_OPTIONAL_SKILLS,
+#       SITE_COLLECTION, SITE_DOCS_*, SITE_KB_BACKEND, SITE_HAS_REMOTE_MCP,
+#       SITE_REMOTE_MCP_*, SITE_DEFAULT_INFERENCE, SITE_PARTITION,
+#       SITE_SCHEDULER_*, SITE_PERM_*, SITE_LOCAL_*, SITE_DIR_RESOLVED.
+#
+# SITE_KB_BACKEND is a site pin: a site declares its knowledge base and the user does
+# not choose another.
+# shellcheck source=setup/site_config.sh
+. "$(dirname "${BASH_SOURCE[0]}")/site_config.sh"
+
 get_site_config() {
-  local site="$1"
+  local site="${1:-${HPC_SITE:-lumi}}"
 
-  # Reset optional fields so a previous site's values don't leak.
-  SITE_HAS_REMOTE_MCP="false"
-  SITE_REMOTE_MCP_NAME=""
-  SITE_REMOTE_MCP_URL=""
-  SITE_REMOTE_MCP_TOOL=""
-  SITE_REMOTE_MCP_DESCRIPTION=""
-  SITE_OPTIONAL_SKILLS=""
-  SITE_KB_BACKEND=""
-  SITE_SLURM_SKILL=""
-  SITE_DEFAULT_INFERENCE="aitta"
+  read_site_config "$(site_dir "$site")" || return 1
 
-  case "$site" in
-    LUMI|lumi)
-      SITE_DOCS_REPO="https://github.com/Lumi-supercomputer/lumi-userguide.git"
-      SITE_DOCS_SUBPATH="docs"
-      SITE_DOCS_GLOB="**/*.md"
-      SITE_DOCS_FILE_TYPE="markdown"
-      SITE_COLLECTION="LUMI_documentation"
-      SITE_SKILLS="profiling energy-profiling lumi-resource-management lumi-slurm-job-management"
-      SITE_OPTIONAL_SKILLS="geak-optimization"
-      SITE_SLURM_SKILL="lumi-slurm-job-management"
-      # LUMI AI Factory provides a public, regularly-updated MCP serve
-      # over the LUMI Docs and LUMI AI Guide knowledge base.
-      # https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-serve
-      SITE_HAS_REMOTE_MCP="true"
-      SITE_REMOTE_MCP_NAME="lumi-aif"
-      SITE_REMOTE_MCP_URL="https://lumi-aif-agents.2.rahtiapp.fi/mcp"
-      SITE_REMOTE_MCP_TOOL="retrieve_docs"
-      SITE_REMOTE_MCP_DESCRIPTION="LUMI AI Factory MCP (LUMI Docs + LUMI AI Guide, managed by CSC)"
-      SITE_DEFAULT_INFERENCE="aitta"
-      ;;
-    FRONTIER|frontier)
-      # OLCF Frontier User Guide. The repo also documents other OLCF systems;
-      # index only this file.
-      # https://github.com/olcf/olcf-user-docs/blob/master/systems/frontier_user_guide.rst
-      # Loaded as plain text: build_db.py's olcf example does the same, and the
-      # container does not install the unstructured rst extra.
-      SITE_DOCS_REPO="https://github.com/olcf/olcf-user-docs.git"
-      SITE_DOCS_SUBPATH="systems"
-      SITE_DOCS_GLOB="frontier_user_guide.rst"
-      SITE_DOCS_FILE_TYPE="text"
-      SITE_COLLECTION="FRONTIER_documentation"
-      SITE_SKILLS="profiling energy-profiling frontier-resource-management frontier-slurm-job-management frontier-frequency-power-capping"
-      SITE_OPTIONAL_SKILLS="geak-optimization"
-      SITE_SLURM_SKILL="frontier-slurm-job-management"
-      SITE_KB_BACKEND="local-chroma"
-      # Aitta is the LUMI inference service. Frontier talks to Anthropic directly.
-      SITE_DEFAULT_INFERENCE="anthropic"
-      ;;
-    *)
-      echo "Unknown site: $site" >&2
-      return 1
-      ;;
-  esac
+  # A path-form site is saved to config.env and read back from another directory,
+  # so persist what it resolved to rather than what was typed. A name stays a name:
+  # it is looked up in SITES_DIR, which does not move.
+  if [[ "$site" == */* ]]; then
+    HPC_SITE="$SITE_DIR_RESOLVED"
+  fi
 
   if [[ -n "$SITE_KB_BACKEND" ]]; then
     KB_BACKEND="$SITE_KB_BACKEND"
@@ -118,7 +146,7 @@ get_site_config() {
 # ── Interactive helpers ────────────────────────────────────────────────────────
 
 read_secret() {
-  local prompt="$1" result="" cha
+  local prompt="$1" result="" char
   printf '%s' "$prompt"
   while IFS= read -rs -n1 char; do
     if [[ -z "$char" ]]; then
@@ -139,16 +167,74 @@ read_secret() {
 
 # ── Interactive menus ─────────────────────────────────────────────────────────
 
+# Built from the sites/ directory rather than a hardcoded list, so adding a site adds
+# its menu entry. This was the second of three places every site had to be named.
 select_hpc_site() {
+  local names=() name choice index=1
+
+  while IFS= read -r name; do
+    names+=( "$name" )
+  done < <(list_site_names)
+
+  if [[ ${#names[@]} -eq 0 ]]; then
+    echo "ERROR: no sites found in $SITES_DIR" >&2
+    exit 1
+  fi
+
+  if [[ ${#names[@]} -eq 1 ]]; then
+    HPC_SITE="${names[0]}"
+    echo "Site: $HPC_SITE (the only one installed)"
+    get_site_config "$HPC_SITE"
+    return
+  fi
+
+  # Which entry Enter should pick. The list is alphabetical, so position 1 means
+  # whichever site sorts first — on a LUMI login node that is frontier, and the
+  # old hardcoded `choice=1` silently configured the wrong cluster, clone of
+  # another site's documentation included. The module already says where we are.
+  local default_index="" default_name="${HPC_ASSISTANT_SITE:-}"
+  if [[ -n "$default_name" ]]; then
+    index=1
+    for name in "${names[@]}"; do
+      # Names are matched case-insensitively: a modulefile may carry LUMI.
+      if [[ "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" \
+            == "$(printf '%s' "$default_name" | tr '[:upper:]' '[:lower:]')" ]]; then
+        default_index="$index"
+        break
+      fi
+      index=$((index + 1))
+    done
+  fi
+
   echo "Select your HPC site:"
-  echo "  1) LUMI"
-  echo "  2) Frontier (OLCF)"
-  read -rp "Choice [1]: " choice
-  case "$choice" in
-    1|"") HPC_SITE="LUMI" ;;
-    2)    HPC_SITE="FRONTIER" ;;
-    *) echo "Invalid choice." >&2; exit 1 ;;
-  esac
+  index=1
+  for name in "${names[@]}"; do
+    if [[ "$index" == "$default_index" ]]; then
+      echo "  $index) $name  (this cluster)"
+    else
+      echo "  $index) $name"
+    fi
+    index=$((index + 1))
+  done
+
+  if [[ -n "$default_index" ]]; then
+    read -rp "Choice [$default_index]: " choice
+    [[ -z "$choice" ]] && choice="$default_index"
+  else
+    # No site to infer, so there is no safe default: ask rather than guess.
+    read -rp "Choice [1-${#names[@]}]: " choice
+    if [[ -z "$choice" ]]; then
+      echo "No site selected. Re-run and choose one, or set HPC_ASSISTANT_SITE." >&2
+      exit 1
+    fi
+  fi
+
+  if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#names[@]} )); then
+    echo "Invalid choice." >&2
+    exit 1
+  fi
+
+  HPC_SITE="${names[$((choice - 1))]}"
   get_site_config "$HPC_SITE"
 }
 
@@ -178,6 +264,60 @@ select_knowledge_base() {
   fi
 }
 
+# What a backend should be offered as, for this site.
+#
+# Sets INF_API_BASE, INF_MODEL, INF_PROXY_PORT. A site's declared
+# defaults.inference.{api_base,model,proxy_port} describe the backend it declares, so
+# they apply only when the backend being resolved is that one — LUMI's declared model
+# is an Aitta model and must not be offered to someone choosing Anthropic.
+#
+# The fallbacks are the conventional values for each backend, kept here so there is one
+# copy rather than the three that used to be spread across setup.sh and this file.
+# The name to show a human. The identifier is what site.conf declares; this is prose.
+inference_label() {
+  case "${1:-}" in
+    anthropic)     printf 'Anthropic API' ;;
+    aitta)         printf 'Aitta inference service' ;;
+    custom-openai) printf 'Custom OpenAI-compatible endpoint' ;;
+    *)             printf '%s' "${1:-unknown}" ;;
+  esac
+}
+
+inference_defaults() {
+  local backend="${1:-}"
+  local site_api="" site_model="" site_port=""
+
+  if [[ "$backend" == "${SITE_DEFAULT_INFERENCE:-}" ]]; then
+    site_api="${SITE_DEFAULT_API_BASE:-}"
+    site_model="${SITE_DEFAULT_MODEL:-}"
+    site_port="${SITE_DEFAULT_PROXY_PORT:-}"
+  fi
+
+  case "$backend" in
+    aitta)
+      INF_API_BASE="${site_api:-https://aitta-api.csc.fi/openai/v1}"
+      INF_MODEL="${site_model:-Qwen/Qwen3.6-27B}"
+      INF_PROXY_PORT="${site_port:-8001}"
+      ;;
+    anthropic)
+      INF_API_BASE="${site_api:-https://api.anthropic.com}"
+      INF_MODEL="${site_model:-claude-sonnet-4-6}"
+      INF_PROXY_PORT=""
+      ;;
+    custom-openai)
+      INF_API_BASE="${site_api:-$DEFAULT_CUSTOM_API_BASE}"
+      INF_MODEL="${site_model:-}"
+      INF_PROXY_PORT="${site_port:-8001}"
+      ;;
+    *)
+      # Returning quietly here would let an unrecognised backend reach the end of
+      # setup with nothing configured and no error.
+      INF_API_BASE=""; INF_MODEL=""; INF_PROXY_PORT=""
+      return 1
+      ;;
+  esac
+}
+
 select_inference_backend() {
   echo ""
   echo "Select inference backend:"
@@ -188,36 +328,38 @@ select_inference_backend() {
   case "$choice" in
     1)
       INFERENCE_BACKEND="aitta"
-      read -rp "Aitta API base URL [https://aitta-api.csc.fi/openai/v1]: " INPUT
-      AITTA_API_BASE="${INPUT:-https://aitta-api.csc.fi/openai/v1}"
+      inference_defaults aitta
+      read -rp "Aitta API base URL [$INF_API_BASE]: " INPUT
+      AITTA_API_BASE="${INPUT:-$INF_API_BASE}"
 
       read_secret "Aitta API token: " AITTA_TOKEN
 
-      # Known default models are listed in setup/aitta-proxy/config.yaml.
       echo "  (Known models are listed in setup/aitta-proxy/config.yaml)"
-      read -rp "Target model [Qwen/Qwen3.6-27B]: " INPUT
-      TARGET_MODEL="${INPUT:-Qwen/Qwen3.6-27B}"
+      read -rp "Target model [$INF_MODEL]: " INPUT
+      TARGET_MODEL="${INPUT:-$INF_MODEL}"
 
-      read -rp "Proxy port [8001]: " INPUT
-      PROXY_PORT="${INPUT:-8001}"
+      read -rp "Proxy port [$INF_PROXY_PORT]: " INPUT
+      PROXY_PORT="${INPUT:-$INF_PROXY_PORT}"
       ;;
     2)
       INFERENCE_BACKEND="anthropic"
+      inference_defaults anthropic
       read_secret "Anthropic API key: " ANTHROPIC_API_KEY
-      read -rp "Base URL [https://api.anthropic.com]: " INPUT
-      ANTHROPIC_BASE_URL="${INPUT:-https://api.anthropic.com}"
-      read -rp "Model [claude-sonnet-4-6]: " INPUT
-      ANTHROPIC_MODEL="${INPUT:-claude-sonnet-4-6}"
+      read -rp "Base URL [$INF_API_BASE]: " INPUT
+      ANTHROPIC_BASE_URL="${INPUT:-$INF_API_BASE}"
+      read -rp "Model [$INF_MODEL]: " INPUT
+      ANTHROPIC_MODEL="${INPUT:-$INF_MODEL}"
       ;;
     3)
       INFERENCE_BACKEND="custom-openai"
+      inference_defaults custom-openai || true
       echo ""
       echo "Any endpoint exposing the OpenAI /chat/completions API works here"
       echo "(vLLM, llama.cpp, Ollama, TGI, LiteLLM, a site-hosted gateway, ...)."
       echo "Include the API version path, e.g. http://localhost:8000/v1"
       echo ""
-      read -rp "API base URL [$DEFAULT_CUSTOM_API_BASE]: " INPUT
-      CUSTOM_API_BASE="${INPUT:-$DEFAULT_CUSTOM_API_BASE}"
+      read -rp "API base URL [$INF_API_BASE]: " INPUT
+      CUSTOM_API_BASE="${INPUT:-$INF_API_BASE}"
 
       echo "  (Leave empty for a local server that does not check the key.)"
       read_secret "API key: " CUSTOM_API_KEY
@@ -232,21 +374,29 @@ select_inference_backend() {
         }
       done
 
-      read -rp "Proxy port [8001]: " INPUT
-      PROXY_PORT="${INPUT:-8001}"
+      read -rp "Proxy port [${INF_PROXY_PORT:-8001}]: " INPUT
+      PROXY_PORT="${INPUT:-${INF_PROXY_PORT:-8001}}"
       ;;
     *) echo "Invalid choice." >&2; exit 1 ;;
   esac
 }
 
-# True when the LiteLLM proxy is required: an OpenAI-compatible backend behind an
-# agent that only speaks the Anthropic API (i.e. anything but OpenCode, which
-# talks to such endpoints directly).
+# True when the LiteLLM proxy is required: an OpenAI-compatible backend behind a
+# framework that only speaks the Anthropic API. Which frameworks those are is
+# framework_needs_litellm_proxy, so a new one is an arm there rather than here.
 uses_litellm_proxy() {
+  framework_needs_litellm_proxy || return 1
   case "${INFERENCE_BACKEND:-}" in
-    aitta|custom-openai) [[ "${AGENT_FRAMEWORK:-}" != "opencode" ]] ;;
+    aitta|custom-openai) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# True when a local ChromaDB has to be built and served: the knowledge base is one, and
+# the framework is connected to it. Which frameworks are is framework_uses_local_chroma.
+uses_local_chroma() {
+  [[ "${KB_BACKEND:-}" == "local-chroma" ]] || return 1
+  framework_uses_local_chroma
 }
 
 # Resolve the active OpenAI-compatible endpoint into backend-agnostic variables:
@@ -276,19 +426,45 @@ resolve_openai_endpoint() {
   fi
 }
 
+# Menu order is the wizard order. A new framework is a line here plus one arm in
+# each dispatcher at the bottom of this file.
+framework_menu_entries() {
+  cat <<'EOF'
+claude-code|Claude Code
+opencode|OpenCode
+grok-build|Grok Build
+EOF
+}
+
 select_agent_framework() {
+  local i=0 name label choice
+
   echo ""
   echo "Select agent framework:"
-  echo "  1) Claude Code"
-  echo "  2) OpenCode"
-  echo "  3) Generic (manual agent configuration)"
-  read -rp "Choice [1-3]: " choice
-  case "$choice" in
-    1) AGENT_FRAMEWORK="claude-code" ;;
-    2) AGENT_FRAMEWORK="opencode" ;;
-    3) AGENT_FRAMEWORK="generic" ;;
-    *) echo "Invalid choice." >&2; exit 1 ;;
-  esac
+  while IFS='|' read -r name label; do
+    [[ -n "$name" ]] || continue
+    i=$((i + 1))
+    printf '  %s) %s\n' "$i" "$label"
+  done < <(framework_menu_entries)
+
+  read -rp "Choice [1-${i}]: " choice
+  if [[ ! "$choice" =~ ^[0-9]+$ ]] || [[ "$choice" -lt 1 || "$choice" -gt "$i" ]]; then
+    echo "Invalid choice." >&2
+    exit 1
+  fi
+
+  i=0
+  while IFS='|' read -r name label; do
+    [[ -n "$name" ]] || continue
+    i=$((i + 1))
+    if [[ "$i" -eq "$choice" ]]; then
+      AGENT_FRAMEWORK="$name"
+      return 0
+    fi
+  done < <(framework_menu_entries)
+
+  echo "Invalid choice." >&2
+  exit 1
 }
 
 # ── Credential persistence ────────────────────────────────────────────────────
@@ -338,16 +514,17 @@ save_config() {
       echo "CHROMA_MCP_SIF=${CHROMA_MCP_SIF:-}"
       echo "BUILD_DB_SIF=${BUILD_DB_SIF:-}"
       echo "DOCS_DIR=${DOCS_DIR:-}"
-    elif [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
-      echo "REMOTE_MCP_NAME=${SITE_REMOTE_MCP_NAME:-}"
-      echo "REMOTE_MCP_URL=${SITE_REMOTE_MCP_URL:-}"
-      echo "REMOTE_MCP_TOOL=${SITE_REMOTE_MCP_TOOL:-}"
     fi
+    # A remote MCP's name, URL and tool are cluster facts, so nothing about them is
+    # saved here: they are re-read from site.conf every run. Cached, a stale copy won —
+    # consumers preferred the saved value, so moving the endpoint would leave every
+    # existing install injecting the old URL until setup.sh was run again.
     if [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
       echo "CUSTOM_API_BASE=${CUSTOM_API_BASE:-}"
       echo "CUSTOM_MODEL=${CUSTOM_MODEL:-}"
     fi
-    if [[ "$AGENT_FRAMEWORK" != "opencode" ]]; then
+    # Grok Build uses its own models: no proxy, so nothing to remember about one.
+    if [[ "$AGENT_FRAMEWORK" != "opencode" && "$AGENT_FRAMEWORK" != "grok-build" ]]; then
       echo "AITTA_PROXY_SIF=${AITTA_PROXY_SIF:-}"
       echo "PROXY_PORT=${PROXY_PORT:-8001}"
       echo "PROXY_HOST=${PROXY_HOST:-}"
@@ -378,7 +555,13 @@ load_config() {
     source "$CREDENTIALS_FILE"
   fi
 
-  get_site_config "$HPC_SITE"
+  # Refuse rather than continue with empty SITE_* variables. A saved HPC_SITE can
+  # name a directory that has since moved or been deleted, and every later step
+  # would then run against a site that was never read.
+  get_site_config "$HPC_SITE" || {
+    echo "ERROR: saved site '$HPC_SITE' could not be read ($CONFIG_FILE)." >&2
+    return 1
+  }
 
   # Backward-compat: configs written before KB_BACKEND existed are local-chroma.
   KB_BACKEND="${KB_BACKEND:-local-chroma}"
@@ -388,103 +571,30 @@ load_config() {
 
 # ── Agent project configuration (shared by setup.sh and hpc-assistant-init) ───
 
-prepare_system_prompt_vars() {
-  COLLECTION="${COLLECTION:-$SITE_COLLECTION}"
-  if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
-    KB_INSTRUCTION="**Query the knowledge base** — use the \`${SITE_REMOTE_MCP_TOOL}\` tool from the \`${SITE_REMOTE_MCP_NAME}\` MCP server (${SITE_REMOTE_MCP_DESCRIPTION}) for site-specific documentation not covered by skills."
-  elif [[ "${KB_BACKEND:-local-chroma}" == "none" ]]; then
-    KB_INSTRUCTION="**Site documentation** — this site has no knowledge-base server. Use the installed skills, and say when you are going beyond them."
-  else
-    KB_INSTRUCTION="**Query the knowledge base** — use the chroma MCP tool (collection: \`${COLLECTION}\`) for site-specific documentation not covered by skills."
-  fi
-}
+# prepare_system_prompt_vars built a {{KB_INSTRUCTION}} sentence for the shared prompt
+# template. Both are gone: each site writes that sentence itself, naming its own
+# knowledge base, which is the only way a site with none can say so in its own words.
 
-render_system_prompt() {
+copy_site_system_prompt() {
   local dest="$1"
-  # The baked LUMI prompt names lumi-aif. Other sites render the shared template.
-  if [[ "${HPC_SITE}" == "LUMI" && "${USE_DEFAULTS:-false}" == "true" ]]; then
-    cp "$SETUP_DIR/templates/lumi-system-prompt.md" "$dest"
-  else
-    prepare_system_prompt_vars
-    sed \
-      -e "s|{{HPC_SITE}}|${HPC_SITE}|g" \
-      -e "s|{{KB_INSTRUCTION}}|${KB_INSTRUCTION}|g" \
-      -e "s|{{SLURM_SKILL}}|${SITE_SLURM_SKILL}|g" \
-      "$SETUP_DIR/templates/system-prompt.md" > "$dest"
-  fi
+
+  # Always the site's own file. --render is about the agent configuration, where a
+  # user may want the endpoint and model they asked for rather than baked-in ones;
+  # rendering a prompt from a shared template would substitute a cluster name into
+  # generic filesystem advice, which is worse, not more configurable.
+  cp "$SITE_DIR_RESOLVED/$SITE_FILE_SYSTEM_PROMPT" "$dest"
 }
 
-render_opencode_json() {
-  local dest="$1"
-  # A custom endpoint has no pre-baked site template by definition — its URL and
-  # model come from the user, so always render from the parameterized template.
-  # Baked OpenCode files register the LUMI knowledge base. Other sites render the
-  # parameterized templates so inference stays the same and mcp stays empty.
-  if [[ "${HPC_SITE}" == "LUMI" && "${USE_DEFAULTS:-false}" == "true" ]] && [[ "${INFERENCE_BACKEND:-aitta}" != "custom-openai" ]]; then
-    case "${INFERENCE_BACKEND:-aitta}" in
-      aitta)     cp "$SETUP_DIR/templates/lumi-opencode-aitta.json" "$dest" ;;
-      anthropic) cp "$SETUP_DIR/templates/lumi-opencode-anthropic.json" "$dest" ;;
-      *)
-        echo "ERROR: Unknown inference backend for OpenCode defaults: ${INFERENCE_BACKEND}" >&2
-        return 1
-        ;;
-    esac
-    return 0
-  fi
-
-  AITTA_API_BASE="${AITTA_API_BASE:-https://aitta-api.csc.fi/openai/v1}"
-  TARGET_MODEL="${TARGET_MODEL:-openai/gpt-oss-120b}"
-  ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-claude-sonnet-4-6}"
-
-  local oc_mcp_block="{}"
-  if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
-    oc_mcp_block="{ \"${SITE_REMOTE_MCP_NAME}\": { \"type\": \"remote\", \"url\": \"${SITE_REMOTE_MCP_URL}\", \"enabled\": true } }"
-  elif [[ -n "${CONTAINER_RT:-}" && -n "${CHROMA_MCP_SIF:-}" && -n "${CHROMA_DATA_DIR:-}" ]]; then
-    # OpenCode starts this process itself, so no chroma-mcp instance is required.
-    # The published image CMD exits (Pydantic 2.14 removed eval_type_backport,
-    # which mcp==1.6.0 still imports). Pin Pydantic and exec the SIF directly.
-    # Servers live under mcp.servers; a numeric timeout is rejected.
-    oc_mcp_block="{ \"servers\": { \"chroma\": { \"type\": \"local\", \"command\": [\"${CONTAINER_RT}\", \"exec\", \"--bind\", \"${CHROMA_DATA_DIR}:${CONTAINER_CHROMA_MOUNT}\", \"${CHROMA_MCP_SIF}\", \"uvx\", \"--with\", \"pydantic<2.14\", \"chroma-mcp\", \"--client-type\", \"persistent\", \"--data-dir\", \"${CONTAINER_CHROMA_MOUNT}\"], \"timeout\": { \"startup\": 120000, \"request\": 60000 } } } }"
-  fi
-
-  case "${INFERENCE_BACKEND:-aitta}" in
-    aitta)
-      sed \
-        -e "s|{{AITTA_API_BASE}}|${AITTA_API_BASE}|g" \
-        -e "s|{{TARGET_MODEL}}|${TARGET_MODEL}|g" \
-        -e "s|\"{{OC_MCP_BLOCK}}\"|${oc_mcp_block}|g" \
-        "$SETUP_DIR/templates/opencode-aitta.json" > "$dest"
-      ;;
-    anthropic)
-      sed \
-        -e "s|{{ANTHROPIC_MODEL}}|${ANTHROPIC_MODEL}|g" \
-        -e "s|\"{{OC_MCP_BLOCK}}\"|${oc_mcp_block}|g" \
-        "$SETUP_DIR/templates/opencode-anthropic.json" > "$dest"
-      ;;
-    custom-openai)
-      resolve_openai_endpoint || return 1
-      sed \
-        -e "s|{{CUSTOM_API_BASE}}|${ENDPOINT_API_BASE}|g" \
-        -e "s|{{CUSTOM_MODEL}}|${ENDPOINT_MODEL}|g" \
-        -e "s|\"{{OC_MCP_BLOCK}}\"|${oc_mcp_block}|g" \
-        "$SETUP_DIR/templates/opencode-custom.json" > "$dest"
-      ;;
-    *)
-      echo "ERROR: Unknown inference backend: ${INFERENCE_BACKEND}" >&2
-      return 1
-      ;;
-  esac
-}
-
+# From the site, not a case statement: this was the fourth place every site's skills
+# had to be named.
 optional_skill_description() {
-  case "$1" in
-    geak-optimization)
-      echo "GEAK GPU kernel optimizer (AMD Instinct). Extra GEAK install + API key; skip for normal HPC jobs."
-      ;;
-    *)
-      echo "optional skill"
-      ;;
-  esac
+  local want="$1" line
+  while IFS= read -r line; do
+    [[ "${line%%	*}" == "$want" ]] || continue
+    printf '%s' "${line#*	}"
+    return 0
+  done <<< "${SITE_OPTIONAL_SKILL_DESCRIPTIONS:-}"
+  printf 'optional skill'
 }
 
 is_known_optional_skill() {
@@ -571,29 +681,63 @@ select_optional_skills() {
   ENABLED_OPTIONAL_SKILLS="$selected"
 }
 
+# The copy is made in a directory of its own beside the destination and swapped in.
+# Whatever was there is moved aside, not deleted, until the swap and $3 have both
+# succeeded; if either fails it is put back. $3, when given, is run once the copy is in
+# place.
 _copy_skill() {
-  local dest_root="$1" skill="$2"
-  if [[ -d "$SKILLS_DIR/$skill" ]]; then
-    echo "  Installing skill: $skill"
-    rm -rf "$dest_root/$skill"
-    cp -r "$SKILLS_DIR/$skill" "$dest_root/$skill"
-  else
-    echo "  WARNING: Skill directory not found: $SKILLS_DIR/$skill" >&2
+  local dest_root="$1" skill="$2" after_copy="${3:-}"
+  local src dest="$1/$2" stage old=""
+  src="$(site_skills_dir)/$skill"
+  if [[ ! -d "$src" ]]; then
+    echo "  WARNING: Skill directory not found: $src" >&2
+    return 0
   fi
+  echo "  Installing skill: $skill"
+  stage="$(mktemp -d "$dest_root/.$skill.XXXXXX")" || return 1
+  if ! cp -r "$src" "$stage/new"; then
+    rm -rf "$stage"
+    return 1
+  fi
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    old="$stage/old"
+    if ! mv "$dest" "$old"; then
+      rm -rf "$stage"
+      return 1
+    fi
+  fi
+  if mv "$stage/new" "$dest" && { [[ -z "$after_copy" ]] || "$after_copy" "$dest_root" "$skill"; }; then
+    rm -rf "$stage"
+    return 0
+  fi
+  # Init's copy leaves the skill's path before what was there comes back. If either move
+  # fails, the stage stays, since it may hold the only copy of the user's directory.
+  if [[ -e "$dest" || -L "$dest" ]] && ! mv "$dest" "$stage/failed"; then
+    echo "  ERROR: could not take the failed copy of $skill out of $dest${old:+; the original is in $old}" >&2
+    return 1
+  fi
+  if [[ -n "$old" ]] && ! mv "$old" "$dest"; then
+    echo "  ERROR: could not put $dest back; it is in $old" >&2
+    return 1
+  fi
+  rm -rf "$stage"
+  return 1
 }
 
+# $2, when given, is a command run with the destination and each skill's name once that
+# skill is in place, and only then.
 install_site_skills() {
-  local dest_root="$1"
+  local dest_root="$1" after_copy="${2:-}"
   mkdir -p "$dest_root"
 
   local skill
   for skill in $SITE_SKILLS; do
-    _copy_skill "$dest_root" "$skill"
+    _copy_skill "$dest_root" "$skill" "$after_copy" || return 1
   done
 
   for skill in ${SITE_OPTIONAL_SKILLS:-}; do
     if is_optional_skill_enabled "$skill"; then
-      _copy_skill "$dest_root" "$skill"
+      _copy_skill "$dest_root" "$skill" "$after_copy" || return 1
     elif [[ -d "$dest_root/$skill" ]]; then
       echo "  Removing disabled optional skill: $skill"
       rm -rf "$dest_root/$skill"
@@ -604,82 +748,6 @@ install_site_skills() {
 _should_write_file() {
   local path="$1"
   [[ "${FORCE_CONFIG_OVERWRITE:-false}" == "true" ]] || [[ ! -f "$path" ]]
-}
-
-configure_opencode_project() {
-  local project_dir="$1"
-  local oc_skills_dir="$project_dir/.opencode/skills"
-
-  echo "Configuring OpenCode in: $project_dir"
-  install_site_skills "$oc_skills_dir"
-
-  if _should_write_file "$project_dir/AGENTS.md"; then
-    render_system_prompt "$project_dir/AGENTS.md"
-    echo "  Wrote AGENTS.md"
-  else
-    echo "  Skipping AGENTS.md (already exists; use --force to overwrite)"
-  fi
-
-  if _should_write_file "$project_dir/opencode.json"; then
-    render_opencode_json "$project_dir/opencode.json"
-    echo "  Wrote opencode.json"
-  else
-    echo "  Skipping opencode.json (already exists; use --force to overwrite)"
-  fi
-}
-
-register_claude_remote_mcp() {
-  if [[ "${KB_BACKEND:-local-chroma}" != "remote-mcp" ]]; then
-    return 0
-  fi
-  if ! command -v claude &>/dev/null; then
-    echo "  WARNING: claude CLI not found — skipping MCP registration." >&2
-    return 0
-  fi
-  echo "  Registering remote MCP '$SITE_REMOTE_MCP_NAME' with Claude Code..."
-  claude mcp remove "$SITE_REMOTE_MCP_NAME" 2>/dev/null || true
-  claude mcp add --transport http "$SITE_REMOTE_MCP_NAME" "$SITE_REMOTE_MCP_URL"
-}
-
-register_claude_chroma_mcp() {
-  if ! command -v claude &>/dev/null; then
-    echo "  WARNING: claude CLI not found — skipping chroma MCP registration." >&2
-    return 0
-  fi
-  if [[ -z "${CONTAINER_RT:-}" || -z "${CHROMA_MCP_SIF:-}" || -z "${CHROMA_DATA_DIR:-}" ]]; then
-    echo "  WARNING: chroma MCP not registered — container runtime or SIF path is unset." >&2
-    return 0
-  fi
-  echo "  Registering chroma MCP with Claude Code..."
-  claude mcp remove chroma 2>/dev/null || true
-  claude mcp add chroma \
-    -- "$CONTAINER_RT" exec \
-    --bind "${CHROMA_DATA_DIR}:${CONTAINER_CHROMA_MOUNT}" \
-    "$CHROMA_MCP_SIF" \
-    uvx --with 'pydantic<2.14' chroma-mcp \
-    --client-type persistent \
-    --data-dir "$CONTAINER_CHROMA_MOUNT"
-}
-
-configure_claude_code_project() {
-  local project_dir="$1"
-  local claude_skills_dir="$project_dir/.claude/skills"
-
-  echo "Configuring Claude Code in: $project_dir"
-  install_site_skills "$claude_skills_dir"
-
-  if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
-    register_claude_remote_mcp
-  elif [[ "${KB_BACKEND:-}" == "local-chroma" ]]; then
-    register_claude_chroma_mcp
-  fi
-
-  if _should_write_file "$project_dir/CLAUDE.md"; then
-    render_system_prompt "$project_dir/CLAUDE.md"
-    echo "  Wrote CLAUDE.md"
-  else
-    echo "  Skipping CLAUDE.md (already exists; use --force to overwrite)"
-  fi
 }
 
 # ── Local mode (agent on the user's machine, cluster over SSH) ─────────────────
@@ -694,14 +762,26 @@ configure_claude_code_project() {
 # docs/LOCAL-MODE.md and the local-mode prompt.
 LOCAL_MODE_FILE_ACCESS_MODES="rsync"
 
+# Fall back to what the site declares, not to one cluster's values. These used to be
+# "lumi" and "small-g" literally, so any other site's project was configured with
+# LUMI's host alias and a partition that does not exist there — and "small-g" is not
+# caught by grepping for "lumi".
 local_mode_defaults() {
   LOCAL_ROOT="${LOCAL_ROOT:-$PWD}"
-  REMOTE_HOST="${REMOTE_HOST:-lumi}"
+  REMOTE_HOST="${REMOTE_HOST:-${SITE_LOCAL_REMOTE_HOST:-}}"
   REMOTE_ROOT="${REMOTE_ROOT:-}"
   SLURM_ACCOUNT="${SLURM_ACCOUNT:-}"
   FILE_ACCESS_MODE="${FILE_ACCESS_MODE:-rsync}"
-  SSHFS_MOUNTPOINT="${SSHFS_MOUNTPOINT:-$HOME/mnt/$REMOTE_HOST}"
-  DEFAULT_PARTITION="${DEFAULT_PARTITION:-small-g}"
+  SSHFS_MOUNTPOINT="${SSHFS_MOUNTPOINT:-$HOME/mnt/${REMOTE_HOST:-cluster}}"
+  DEFAULT_PARTITION="${DEFAULT_PARTITION:-${SITE_PARTITION:-}}"
+
+  # A site that declares neither cannot be reached, and saying so here beats writing a
+  # configuration that points at the wrong machine.
+  if [[ -z "$REMOTE_HOST" ]]; then
+    echo "ERROR: no SSH host alias. Pass --remote-host, or have the site declare" >&2
+    echo "       local_mode.remote_host in its site.conf." >&2
+    return 1
+  fi
 }
 
 validate_file_access_mode() {
@@ -781,17 +861,104 @@ check_sshfs_prerequisites() {
   esac
 }
 
+# A whitespace-separated list as a JSON array. No jq on a login node, and no Python
+# either, so this is the shell doing it: each word quoted, comma separated.
+# One JSON array from a newline-separated list.
+#
+# `for item in $1` split every value on whitespace and glob-expanded it against the
+# working directory, so `scontrol show *` — which site.conf's own format note offers
+# as the reason repeated keys exist — became three elements, one of them whatever
+# happened to be in the current directory. Values are read a line at a time now, and
+# escaped for JSON: a literal " or \ in a path would otherwise produce a file the
+# bridge cannot parse.
+_json_array() {
+  local out="" item
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    item="${item//\\/\\\\}"
+    item="${item//\"/\\\"}"
+    out="${out:+$out, }\"$item\""
+  done <<< "${1:-}"
+  printf '[%s]' "$out"
+}
+
+# NAME<tab>value lines to a JSON object, as site_config.sh flattens preamble.env.*.
+# Name and value are escaped separately; a line without a tab is skipped rather than
+# written as a key with no value, which the bridge would reject at load.
+_json_object() {
+  local out="" line name value
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "$line" in *"	"*) ;; *) continue ;; esac
+    name="${line%%	*}"
+    value="${line#*	}"
+    name="${name//\\/\\\\}"; name="${name//\"/\\\"}"
+    value="${value//\\/\\\\}"; value="${value//\"/\\\"}"
+    out="${out:+$out, }\"$name\": \"$value\""
+  done <<< "${1:-}"
+  printf '{%s}' "$out"
+}
+
+# Escape a scalar for use inside a JSON string. _json_array and _json_object do this
+# for their elements; a value substituted straight into a quoted field in a template
+# needs it too, or a path holding a \ or a " produces a file the bridge cannot parse.
+# Templates that are not JSON -- sync-to-remote.sh, local-mode-prompt.md -- must not
+# use this: a backslash is literal there.
+_json_scalar() {
+  local text="$1"
+  text="${text//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  printf '%s' "$text"
+}
+
+# Escape a string for use as sed's replacement text, where \, & and the delimiter
+# are special. Without this a path containing & silently re-inserted the matched
+# placeholder, and one containing | aborted the render with a sed syntax error.
+# Applied last, after any JSON escaping: it has to see the bytes that will be written.
+_sed_replacement() {
+  local text="$1"
+  text="${text//\\/\\\\}"
+  text="${text//&/\\&}"
+  text="${text//|/\\|}"
+  printf '%s' "$text"
+}
+
 render_hpc_assistant_config() {
   local dest="$1"
+
+  # Everything site-specific used to be literal LUMI data inside this parameterized
+  # template, so every project got LUMI's readable paths and LUMI's login commands
+  # whatever site was asked for.
+  local readable_paths login_commands env_probes scheduler_commands preamble_modules
+  local preamble_env preamble_commands
+  readable_paths="$(_sed_replacement "$(_json_array "${SITE_LOCAL_READABLE_PATHS:-}")")"
+  login_commands="$(_sed_replacement "$(_json_array "${SITE_LOCAL_LOGIN_COMMANDS:-}")")"
+  env_probes="$(_sed_replacement "$(_json_array "${SITE_LOCAL_ENV_PROBES:-}")")"
+  scheduler_commands="$(_sed_replacement "$(_json_array "${SITE_SCHEDULER_COMMANDS:-}")")"
+  preamble_modules="$(_sed_replacement "$(_json_array "${SITE_PREAMBLE_MODULES:-}")")"
+  preamble_env="$(_sed_replacement "$(_json_object "${SITE_PREAMBLE_ENV:-}")")"
+  preamble_commands="$(_sed_replacement "$(_json_array "${SITE_PREAMBLE_COMMANDS:-}")")"
+
   sed \
-    -e "s|{{HPC_SITE}}|${HPC_SITE}|g" \
-    -e "s|{{REMOTE_HOST}}|${REMOTE_HOST}|g" \
-    -e "s|{{REMOTE_ROOT}}|${REMOTE_ROOT}|g" \
-    -e "s|{{SLURM_ACCOUNT}}|${SLURM_ACCOUNT}|g" \
-    -e "s|{{DEFAULT_PARTITION}}|${DEFAULT_PARTITION}|g" \
-    -e "s|{{FILE_ACCESS_MODE}}|${FILE_ACCESS_MODE}|g" \
-    -e "s|{{LOCAL_ROOT}}|${LOCAL_ROOT}|g" \
-    -e "s|{{SSHFS_MOUNTPOINT}}|${SSHFS_MOUNTPOINT}|g" \
+    -e "s|{{HPC_SITE}}|$(_sed_replacement "$(_json_scalar "${SITE_DISPLAY_NAME}")")|g" \
+    -e "s|{{READABLE_PATHS}}|${readable_paths}|g" \
+    -e "s|{{LOGIN_COMMANDS}}|${login_commands}|g" \
+    -e "s|{{ENV_PROBES}}|${env_probes}|g" \
+    -e "s|{{SCHEDULER_BACKEND}}|${SITE_SCHEDULER_BACKEND:-slurm}|g" \
+    -e "s|{{SCHEDULER_COMMANDS}}|${scheduler_commands}|g" \
+    -e "s|{{TRANSPORT}}|${SITE_LOCAL_TRANSPORT:-ssh}|g" \
+    -e "s|{{PREAMBLE_MODULES}}|${preamble_modules}|g" \
+    -e "s|{{PREAMBLE_ENV}}|${preamble_env}|g" \
+    -e "s|{{PREAMBLE_COMMANDS}}|${preamble_commands}|g" \
+    -e "s|{{PREAMBLE_APPLY_TO_SCHEDULER}}|${SITE_PREAMBLE_APPLY_TO_SCHEDULER:-false}|g" \
+    -e "s|{{REMOTE_HOST}}|$(_sed_replacement "$(_json_scalar "${REMOTE_HOST}")")|g" \
+    -e "s|{{REMOTE_ROOT}}|$(_sed_replacement "$(_json_scalar "${REMOTE_ROOT}")")|g" \
+    -e "s|{{SLURM_ACCOUNT}}|$(_sed_replacement "$(_json_scalar "${SLURM_ACCOUNT}")")|g" \
+    -e "s|{{DEFAULT_PARTITION}}|$(_sed_replacement "$(_json_scalar "${DEFAULT_PARTITION}")")|g" \
+    -e "s|{{GPUS_PER_NODE}}|$(_sed_replacement "$(_json_scalar "${SITE_GPUS_PER_NODE:-1}")")|g" \
+    -e "s|{{FILE_ACCESS_MODE}}|$(_sed_replacement "$(_json_scalar "${FILE_ACCESS_MODE}")")|g" \
+    -e "s|{{LOCAL_ROOT}}|$(_sed_replacement "$(_json_scalar "${LOCAL_ROOT}")")|g" \
+    -e "s|{{SSHFS_MOUNTPOINT}}|$(_sed_replacement "$(_json_scalar "${SSHFS_MOUNTPOINT}")")|g" \
     "$SETUP_DIR/templates/hpc-assistant-local.json" > "$dest"
 }
 
@@ -801,195 +968,30 @@ render_hpc_assistant_config() {
 render_sync_script() {
   local dest="$1"
   sed \
-    -e "s|{{REMOTE_HOST}}|${REMOTE_HOST}|g" \
-    -e "s|{{REMOTE_ROOT}}|${REMOTE_ROOT}|g" \
+    -e "s|{{REMOTE_HOST}}|$(_sed_replacement "${REMOTE_HOST}")|g" \
+    -e "s|{{REMOTE_ROOT}}|$(_sed_replacement "${REMOTE_ROOT}")|g" \
     "$SETUP_DIR/templates/sync-to-remote.sh" > "$dest"
   chmod +x "$dest"
 }
 
 # The site prompt describes working on the cluster; local mode changes where work
 # belongs. Appending keeps one source of truth for the shared HPC safety rules.
+# The template marks a few passages <!-- only:grok-build --> or <!-- not:grok-build -->,
+# where Grok Build enforces less than the OpenCode and Claude Code overlays. The other
+# framework's passage is dropped, and the marker lines with it.
 append_local_mode_prompt() {
-  local dest="$1"
+  local dest="$1" drop="only" keep="not"
+  if [[ "${AGENT_FRAMEWORK:-opencode}" == "grok-build" ]]; then
+    drop="not" keep="only"
+  fi
   sed \
-    -e "s|{{REMOTE_HOST}}|${REMOTE_HOST}|g" \
-    -e "s|{{REMOTE_ROOT}}|${REMOTE_ROOT}|g" \
+    -e "/^<!-- ${drop}:grok-build -->\$/,/^<!-- \/${drop}:grok-build -->\$/d" \
+    -e "/^<!-- \/\{0,1\}${keep}:grok-build -->\$/d" \
+    -e "s|{{REMOTE_HOST}}|$(_sed_replacement "${REMOTE_HOST}")|g" \
+    -e "s|{{REMOTE_ROOT}}|$(_sed_replacement "${REMOTE_ROOT}")|g" \
     "$SETUP_DIR/templates/local-mode-prompt.md" >> "$dest"
 }
 
-# OpenCode evaluates bash permissions with the LAST matching rule winning, so the
-# overlay works by appending. Four things change in local mode: every hpc-mcp tool
-# requires approval, because those calls are the actual cluster traffic; paths
-# outside the local project are denied rather than prompted, so the assistant
-# cannot wander the laptop; the login-node template's `ls *` / `find *` allows are
-# revoked, because they do not honour external_directory; raw SSH and file
-# transfer become approval-gated, because otherwise the agent can reach the
-# cluster outside every bound this project declares. Searching the working copy
-# is Read/Glob/Grep, which external_directory can actually bound.
-apply_local_permission_overlay() {
-  local oc_config="$1" file_access_mode="$2"
-
-  if [[ ! -f "$oc_config" ]]; then
-    echo "  ERROR: opencode.json not found at $oc_config" >&2
-    return 1
-  fi
-
-  python3 - "$oc_config" "$file_access_mode" <<'PYEOF'
-import json, sys
-
-path, file_access_mode = sys.argv[1], sys.argv[2]
-with open(path) as f:
-    cfg = json.load(f)
-
-permission = cfg.setdefault("permission", {})
-# OpenCode names MCP tools `{server}_{tool}`. The bridge is registered as `hpc`.
-permission["hpc_*"] = "ask"
-# The project directory is the local bound. "ask" still lets the model try, which
-# is the behaviour we do not want: refuse without a prompt.
-permission["external_directory"] = "deny"
-
-# Policy files live in the project, so "edit": "ask" lets the model rewrite the
-# bound if the user approves. Deny those paths; everything else stays on the
-# existing catch-all (ask, unless the template already used an object).
-edit = permission.get("edit")
-if not isinstance(edit, dict):
-    permission["edit"] = {"*": edit if edit in ("allow", "ask", "deny") else "ask"}
-    edit = permission["edit"]
-elif "*" not in edit:
-    edit["*"] = "ask"
-POLICY_FILES = (
-    "opencode.json",
-    ".hpc-assistant.json",
-    "AGENTS.md",
-    "CLAUDE.md",
-)
-for name in POLICY_FILES:
-    for pattern in (name, f"*/{name}"):
-        edit.pop(pattern, None)
-        edit[pattern] = "deny"
-
-rules = permission.setdefault("bash", {})
-
-def put(pattern, action):
-    """Append a rule, moving it last so it takes precedence."""
-    rules.pop(pattern, None)
-    rules[pattern] = action
-
-# Reaching the cluster outside the declared bounds stays a human decision.
-for cmd in ("ssh", "scp", "sftp", "rsync", "sshfs", "fusermount", "umount"):
-    put(f"{cmd} *", "ask")
-
-# Read-only version control on the local checkout is cheap and constant; gating it
-# just trains the user to approve without reading. Mutating git stays on "git *".
-# Both forms are needed: a glob's "*" cannot match the absent space, so "git status *"
-# never matches a bare "git status", which is how it is usually typed.
-for sub in ("status", "diff", "log", "show", "branch", "remote -v", "rev-parse"):
-    put(f"git {sub}", "allow")
-    put(f"git {sub} *", "allow")
-
-# The login-node template allows `ls *`, `cat *`, `find *`, and friends. Those
-# globs match `ls /elsewhere`, and a bash allow is what actually ran afte
-# external_directory denied Read. Deny the path-taking forms; listing the cwd
-# has no path argument and cannot leave the project. Subdirectories belong to
-# Glob/Read, which do honour external_directory.
-for pattern in (
-    "ls *",
-    "ls -R *",
-    "cat *",
-    "head *",
-    "tail *",
-    "wc *",
-    "find *",
-    "grep *",
-    "diff *",
-    "du *",
-):
-    put(pattern, "deny")
-for pattern in ("ls", "ls -l", "ls -la", "ls -lh", "ls -1", "ls -al", "ls -F", "ls ."):
-    put(pattern, "allow")
-
-# Any other command whose argument is an absolute path, a home path, or `..`.
-for pattern in ("* /*", "* ~", "* ~*", "* ~/*", "* ..", "* ../*", "* */..*"):
-    put(pattern, "deny")
-
-# Bash must not be a writable back door onto the same files.
-for name in POLICY_FILES:
-    put(f"* {name}", "deny")
-    put(f"* */{name}", "deny")
-
-# Denials are re-appended last so no overlay rule above can ever override them.
-for pattern in ("rm -rf *", "chown *", "dd *", "mkfs *", "kill -9 *",
-                "killall *", "reboot *", "shutdown *"):
-    put(pattern, "deny")
-
-with open(path, "w") as f:
-    json.dump(cfg, f, indent=2)
-    f.write("\n")
-PYEOF
-}
-
-# Claude Code's equivalent of the OpenCode overlay above. MCP tools are named
-# mcp__{server}__{tool}; `mcp__hpc__*` matches every tool from the bridge.
-apply_local_claude_permission_overlay() {
-  local settings="$1"
-  mkdir -p "$(dirname "$settings")"
-
-  python3 - "$settings" <<'PYEOF'
-import json, os, sys
-
-path = sys.argv[1]
-cfg = {}
-if os.path.exists(path):
-    with open(path) as handle:
-        loaded = json.load(handle)
-    if isinstance(loaded, dict):
-        cfg = loaded
-
-perms = cfg.setdefault("permissions", {})
-if not isinstance(perms, dict):
-    perms = {}
-    cfg["permissions"] = perms
-ask = perms.get("ask")
-if not isinstance(ask, list):
-    ask = []
-    perms["ask"] = ask
-rule = "mcp__hpc__*"
-if rule not in ask and "mcp__hpc" not in ask:
-    ask.append(rule)
-# File tools refuse paths outside the working directory instead of prompting.
-perms["blockReadsOutsideWorkingDirectories"] = True
-deny = perms.get("deny")
-if not isinstance(deny, list):
-    deny = []
-    perms["deny"] = deny
-for rule in (
-    "Bash(ls *)",
-    "Bash(cat *)",
-    "Bash(find *)",
-    "Bash(grep *)",
-    "Bash(* /*)",
-    "Bash(* ..)",
-    "Bash(* ../*)",
-    "Bash(* ~*)",
-    "Edit(opencode.json)",
-    "Write(opencode.json)",
-    "Edit(.hpc-assistant.json)",
-    "Write(.hpc-assistant.json)",
-    "Edit(AGENTS.md)",
-    "Write(AGENTS.md)",
-    "Edit(CLAUDE.md)",
-    "Write(CLAUDE.md)",
-    "Edit(.claude/settings.json)",
-    "Write(.claude/settings.json)",
-):
-    if rule not in deny:
-        deny.append(rule)
-
-with open(path, "w") as handle:
-    json.dump(cfg, handle, indent=2)
-    handle.write("\n")
-PYEOF
-}
 
 # The bridge is what makes the bounds in .hpc-assistant.json real rather than advisory,
 # so register it as an MCP server for whichever framework is in use. The config path is
@@ -1024,7 +1026,7 @@ resolve_hpc_mcp_command() {
 }
 
 register_hpc_mcp_server() {
-  local project_dir="$1" framework="${2:-opencode}" target
+  local project_dir="$1" framework="${2:-opencode}"
   local HPC_MCP_ARGV=()
 
   # A sandboxed agent cannot start the bridge: it runs outside the sandbox and is
@@ -1034,54 +1036,14 @@ register_hpc_mcp_server() {
   fi
 
   case "$framework" in
-    claude-code) target="$project_dir/.mcp.json" ;;
-    *)           target="$project_dir/opencode.json" ;;
+    opencode)    register_opencode_hpc_mcp "$project_dir" "${HPC_MCP_ARGV[@]}" ;;
+    claude-code) register_claude_hpc_mcp "$project_dir" "${HPC_MCP_ARGV[@]}" ;;
+    grok-build)  register_grok_build_hpc_mcp "$project_dir" "${HPC_MCP_ARGV[@]}" ;;
+    *)
+      echo "  ERROR: no hpc-mcp registration for framework: $framework" >&2
+      return 1
+      ;;
   esac
-
-  if [[ "$framework" != "claude-code" && ! -f "$target" ]]; then
-    echo "  ERROR: opencode.json not found at $target" >&2
-    return 1
-  fi
-
-  python3 - "$target" "$framework" "${SANDBOX_MODE:-false}" "$SANDBOX_MCP_PORT" \
-    "$(sandbox_mcp_url_host)" \
-    ${HPC_MCP_ARGV[@]+"${HPC_MCP_ARGV[@]}"} <<'PYEOF'
-import json, os, sys
-
-path, framework, sandbox, port, mcp_host = sys.argv[1:6]
-argv = sys.argv[6:]
-
-config = {}
-if os.path.exists(path):
-    with open(path) as handle:
-        config = json.load(handle)
-
-if framework == "claude-code":
-    servers = config.setdefault("mcpServers", {})
-    servers["hpc"] = {"command": argv[0], "args": argv[1:]}
-else:
-    # An existing knowledge-base server stays; this is an addition, not a replacement.
-    servers = config.setdefault("mcp", {})
-    if not isinstance(servers, dict):
-        servers = {}
-        config["mcp"] = servers
-    if sandbox == "true":
-        servers["hpc"] = {
-            "type": "remote",
-            # Always host loopback in the project file (host OpenCode + Axis).
-            # MicroSandbox guests override via .hpc-assistant/opencode-guest/.
-            "url": f"http://{mcp_host}:{port}/mcp",
-            "headers": {"X-HPC-MCP-Token": "{file:.hpc-assistant/mcp-token}"},
-            "oauth": False,
-            "enabled": True,
-        }
-    else:
-        servers["hpc"] = {"type": "local", "command": argv, "enabled": True}
-
-with open(path, "w") as handle:
-    json.dump(config, handle, indent=2)
-    handle.write("\n")
-PYEOF
 }
 
 configure_local_project() {
@@ -1110,10 +1072,7 @@ configure_local_project() {
   fi
 
   local prompt_file
-  case "${AGENT_FRAMEWORK:-opencode}" in
-    claude-code) prompt_file="$project_dir/CLAUDE.md" ;;
-    *)           prompt_file="$project_dir/AGENTS.md" ;;
-  esac
+  prompt_file="$(framework_prompt_file "$project_dir")" || return 1
 
   if grep -q '^## Local Mode$' "$prompt_file" 2>/dev/null; then
     echo "  Skipping local-mode section in $(basename "$prompt_file") (already present)"
@@ -1122,19 +1081,13 @@ configure_local_project() {
     echo "  Appended local-mode section to $(basename "$prompt_file")"
   fi
 
-  if [[ "${AGENT_FRAMEWORK:-opencode}" == "opencode" ]]; then
-    apply_local_permission_overlay "$project_dir/opencode.json" "$FILE_ACCESS_MODE"
-    echo "  Applied local-mode permission overlay to opencode.json"
-  elif [[ "${AGENT_FRAMEWORK:-opencode}" == "claude-code" ]]; then
-    apply_local_claude_permission_overlay "$project_dir/.claude/settings.json"
-    echo "  Applied local-mode permission overlay to .claude/settings.json"
-  fi
+  framework_apply_local "$project_dir"
 
   if register_hpc_mcp_server "$project_dir" "${AGENT_FRAMEWORK:-opencode}"; then
-    case "${AGENT_FRAMEWORK:-opencode}" in
-      claude-code) echo "  Registered the hpc-mcp bridge in .mcp.json" ;;
-      *)           echo "  Registered the hpc-mcp bridge in opencode.json" ;;
-    esac
+    framework_registered_bridge
+  else
+    echo "  ERROR: the hpc-mcp bridge was not registered; see the error above." >&2
+    return 1
   fi
 
   mkdir -p "$project_dir/.hpc-assistant"
@@ -1234,7 +1187,7 @@ sandbox_policy_path() {
       echo "$SETUP_DIR/templates/axis-opencode-${os_tag}-aitta.yaml"
       ;;
     custom-openai)
-      id="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' \
+      id="$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' \
         "$(cd "$project_dir" && pwd -P)")"
       echo "$SANDBOX_POLICY_DIR/$(basename "$project_dir")-$id.yaml"
       ;;
@@ -1253,7 +1206,7 @@ sandbox_custom_policy_template() {
 # Prints the host and port of a custom endpoint URL. The host goes into the policy as is,
 # so anything but a plain host name or IP address is refused.
 sandbox_custom_endpoint() {
-  python3 - "$1" <<'PYEOF'
+  python3 -I - "$1" <<'PYEOF'
 import re, sys
 from urllib.parse import urlsplit
 
@@ -1298,8 +1251,10 @@ use_sandbox_api_key_file() {
     (umask 077 && : >"$project_dir/.hpc-assistant/api-key")
     echo "  Created .hpc-assistant/api-key for your API key"
   fi
-  python3 - "$project_dir/opencode.json" <<'PYEOF'
-import json, sys
+  HPC_SETUP_DIR="$SETUP_DIR" python3 -I - "$project_dir/opencode.json" <<'PYEOF'
+import json, os, sys
+sys.path.append(os.environ["HPC_SETUP_DIR"])
+import hpc_json_file
 
 path = sys.argv[1]
 with open(path) as handle:
@@ -1311,9 +1266,7 @@ for provider in (config.get("provider") or {}).values():
         options["apiKey"] = "{file:.hpc-assistant/api-key}"
         changed = True
 if changed:
-    with open(path, "w") as handle:
-        json.dump(config, handle, indent=2)
-        handle.write("\n")
+    hpc_json_file.write(path, config)
 PYEOF
 }
 
@@ -1428,7 +1381,7 @@ write_microsandbox_guest_opencode_overlay() {
     echo "  Skipping .hpc-assistant/opencode-guest/opencode.json (already exists; use --force to overwrite)"
     return 0
   fi
-  python3 - "$dest" "$SANDBOX_MCP_PORT" "$MICROSANDBOX_MCP_HOST" <<'PYEOF'
+  python3 -I - "$dest" "$SANDBOX_MCP_PORT" "$MICROSANDBOX_MCP_HOST" <<'PYEOF'
 import json, sys
 
 dest, port, host = sys.argv[1:4]
@@ -1465,7 +1418,7 @@ prepare_sandbox_project() {
   mkdir -p "$sandbox_home"
   chmod 700 "$sandbox_home"
   if [[ ! -s "$state_dir/mcp-token" ]]; then
-    (umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(32))' >"$state_dir/mcp-token")
+    (umask 077 && python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))' >"$state_dir/mcp-token")
     echo "  Wrote .hpc-assistant/mcp-token"
   fi
   if [[ ! -f "$state_dir/.gitignore" ]]; then
@@ -1498,7 +1451,7 @@ prepare_sandbox_project() {
 save_module_init_config() {
   mkdir -p "$CONFIG_DIR"
   LOCAL_MODE="${LOCAL_MODE:-false}"
-  HPC_SITE="${HPC_SITE:-LUMI}"
+  HPC_SITE="${HPC_SITE:-lumi}"
   AGENT_FRAMEWORK="${AGENT_FRAMEWORK:-opencode}"
   INFERENCE_BACKEND="${INFERENCE_BACKEND:-aitta}"
   KB_BACKEND="${KB_BACKEND:-remote-mcp}"
@@ -1526,18 +1479,18 @@ ensure_local_chroma_kb() {
   detect_container_runtime || return 1
   BUILD_DB_SIF="${BUILD_DB_SIF:-$DEFAULT_SIF_DIR/build-db.sif}"
   CHROMA_MCP_SIF="${CHROMA_MCP_SIF:-$DEFAULT_SIF_DIR/chroma-mcp.sif}"
-  CHROMA_DATA_DIR="${CHROMA_DATA_DIR:-$DEFAULT_CHROMA_DATA_DIR}"
-  DOCS_DIR="${DOCS_DIR:-$DEFAULT_DOCS_DIR}"
+  CHROMA_DATA_DIR="${CHROMA_DATA_DIR:-$(site_chroma_data_dir)}"
+  DOCS_DIR="${DOCS_DIR:-$(site_docs_dir)}"
   export BUILD_DB_SIF CHROMA_MCP_SIF CHROMA_DATA_DIR DOCS_DIR CONTAINER_RT
 
   if [[ ! -f "$BUILD_DB_SIF" || ! -f "$CHROMA_MCP_SIF" ]]; then
     echo "ERROR: local Chroma images not found." >&2
     echo "  build-db   : $BUILD_DB_SIF" >&2
     echo "  chroma-mcp : $CHROMA_MCP_SIF" >&2
-    echo "Pull them once, then re-run init:" >&2
-    echo "  mkdir -p \"$DEFAULT_SIF_DIR\" && cd \"$DEFAULT_SIF_DIR\"" >&2
-    echo "  $CONTAINER_RT build build-db.sif docker://docker.io/amdenterpriseai/hpc-assistant:build-db-latest" >&2
-    echo "  $CONTAINER_RT build chroma-mcp.sif docker://docker.io/amdenterpriseai/hpc-assistant:chroma-mcp-latest" >&2
+    echo "Pull them once, then re-run init from the project directory (${PROJECT_TARGET:-your project}):" >&2
+    echo "  mkdir -p \"$DEFAULT_SIF_DIR\"" >&2
+    echo "  $CONTAINER_RT build \"$DEFAULT_SIF_DIR/build-db.sif\" docker://docker.io/amdenterpriseai/hpc-assistant:build-db-latest" >&2
+    echo "  $CONTAINER_RT build \"$DEFAULT_SIF_DIR/chroma-mcp.sif\" docker://docker.io/amdenterpriseai/hpc-assistant:chroma-mcp-latest" >&2
     return 1
   fi
 
@@ -1669,4 +1622,236 @@ stop_services() {
   if is_instance_running "chroma-mcp"; then
     $CONTAINER_RT instance stop chroma-mcp && echo "  Stopped chroma-mcp."
   fi
+}
+
+# Every remote-MCP name any installed site declares. Teardown needs the whole set
+# rather than the current site's, because the registration it is removing may have been
+# made while a different site was selected.
+all_site_remote_mcp_names() {
+  local dir name
+  for dir in "$SITES_DIR"/*/; do
+    [[ -f "$dir/site.conf" ]] || continue
+    name="$(sed -n 's/^[[:space:]]*knowledge_base\.name[[:space:]]*=[[:space:]]*//p' "$dir/site.conf" | head -1)"
+    [[ -n "$name" ]] && printf '%s\n' "$name"
+  done
+}
+
+# Framework implementations. Sourced last so they can call the helpers above.
+# shellcheck source=frameworks/opencode.sh
+source "$SETUP_DIR/frameworks/opencode.sh"
+# shellcheck source=frameworks/claude-code.sh
+source "$SETUP_DIR/frameworks/claude-code.sh"
+# shellcheck source=frameworks/grok-build.sh
+source "$SETUP_DIR/frameworks/grok-build.sh"
+
+# Where local mode appends the "Local Mode" section of the system prompt.
+framework_prompt_file() {
+  local project_dir="$1"
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    claude-code) printf '%s\n' "$project_dir/CLAUDE.md" ;;
+    opencode|grok-build) printf '%s\n' "$project_dir/AGENTS.md" ;;
+    *)
+      echo "ERROR: no system prompt file for framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Permission overlay or guard. The shared local-mode files are written by the caller.
+framework_apply_local() {
+  local project_dir="$1"
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode)
+      apply_local_permission_overlay "$project_dir/opencode.json" "$FILE_ACCESS_MODE"
+      echo "  Applied local-mode permission overlay to opencode.json"
+      ;;
+    claude-code)
+      apply_local_claude_permission_overlay "$project_dir/.claude/settings.json"
+      echo "  Applied local-mode permission overlay to .claude/settings.json"
+      ;;
+    grok-build)
+      install_cursor_guard "$project_dir"
+      echo "  Installed the Grok Build guard: .cursor/hooks.json, .cursor/hooks/hpc-guard.py, .cursor/sandbox.json, .cursor/permissions.json"
+      ;;
+    *)
+      echo "ERROR: no local-mode setup for framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+framework_registered_bridge() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    claude-code) echo "  Registered the hpc-mcp bridge in .mcp.json" ;;
+    grok-build)  echo "  Registered the hpc-mcp bridge in .cursor/mcp.json" ;;
+    opencode)    echo "  Registered the hpc-mcp bridge in opencode.json" ;;
+    *)
+      echo "ERROR: no hpc-mcp registration message for framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# $2 is "announce" when the wizard wants its one-line preamble. init omits it.
+configure_agent_project() {
+  local project_dir="$1"
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode)
+      if [[ "${2:-}" == "announce" ]]; then
+        echo "Setting up OpenCode skills, rules, and MCP..."
+      fi
+      configure_opencode_project "$project_dir"
+      ;;
+    claude-code)
+      if [[ "${2:-}" == "announce" ]]; then
+        echo "Setting up Claude Code skills and MCP..."
+      fi
+      configure_claude_code_project "$project_dir"
+      ;;
+    grok-build)
+      if [[ "${2:-}" == "announce" ]]; then
+        echo "Setting up Grok Build skills and MCP..."
+      fi
+      configure_grok_build_project "$project_dir"
+      ;;
+    *)
+      echo "ERROR: unsupported agent framework: ${AGENT_FRAMEWORK:-}" >&2
+      echo "       Expected: claude-code, opencode or grok-build." >&2
+      echo "       A saved choice lives in \$XDG_CONFIG_HOME/hpc-assistant/config.env." >&2
+      return 1
+      ;;
+  esac
+}
+
+launch_agent() {
+  case "${AGENT_FRAMEWORK:-}" in
+    claude-code) launch_claude_code ;;
+    opencode)    launch_opencode ;;
+    grok-build)  launch_grok_build ;;
+    *)
+      # Reachable only from a saved config.env written by an older version.
+      echo "ERROR: unsupported agent framework: $AGENT_FRAMEWORK" >&2
+      echo "       Expected: claude-code, opencode or grok-build." >&2
+      echo "       Re-run setup/setup.sh to choose one." >&2
+      return 1
+      ;;
+  esac
+}
+
+# True when the person is not asked which inference service to use.
+framework_brings_own_models() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    grok-build) return 0 ;;
+    opencode|claude-code) return 1 ;;
+    *)
+      echo "ERROR: unsupported agent framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Records INFERENCE_BACKEND=none when this framework brings its own models: there is
+# no backend, and the framework's name is already in AGENT_FRAMEWORK.
+# Returns 0 if the caller should skip the inference questions.
+framework_assign_own_inference() {
+  framework_brings_own_models || return 1
+  INFERENCE_BACKEND="none"
+  export INFERENCE_BACKEND
+}
+
+# True when this framework speaks only the Anthropic API, so an
+# OpenAI-compatible endpoint has to go through the LiteLLM proxy. A framework
+# that brings its own models never does.
+framework_needs_litellm_proxy() {
+  if framework_brings_own_models; then
+    return 1
+  fi
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    claude-code) return 0 ;;
+    opencode) return 1 ;;
+    *)
+      echo "ERROR: unsupported agent framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# True when this framework is connected to a local ChromaDB knowledge base. Grok Build
+# is not, so for it nothing is cloned, built or started.
+framework_uses_local_chroma() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode|claude-code) return 0 ;;
+    grok-build) return 1 ;;
+    *)
+      echo "ERROR: unsupported agent framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# One line for the defaults screen and the summary, when the framework brings
+# its own models.
+framework_inference_summary() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    grok-build) grok_build_inference_summary ;;
+    *)
+      echo "ERROR: no inference summary for framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
+}
+
+# What a summary or banner says is answering: the backend, or, for a framework that
+# brings its own models, what it uses instead of one.
+inference_summary() {
+  if framework_brings_own_models; then
+    framework_inference_summary
+  else
+    printf '%s\n' "${INFERENCE_BACKEND:-}"
+  fi
+}
+
+# Said when an OpenAI-compatible endpoint was chosen and this framework does
+# not need the proxy. Silent unless that framework has something to say.
+framework_proxy_unused_note() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode) opencode_proxy_unused_note ;;
+    *) ;;
+  esac
+}
+
+# Grok Build refuses inference flags. The others accept them.
+framework_check_options() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode|claude-code) ;;
+    grok-build) grok_build_check_options || return 1 ;;
+    *)
+      echo "ERROR: Unsupported framework: $AGENT_FRAMEWORK" >&2
+      echo "       Expected: opencode, claude-code, or grok-build" >&2
+      return 1
+      ;;
+  esac
+}
+
+# The LiteLLM warning, for the framework that needs the proxy.
+framework_warn() {
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    claude-code) warn_claude_code ;;
+    opencode|grok-build) ;;
+    *) ;;
+  esac
+}
+
+# $1 is "init" or "setup". $2 is the project directory (init).
+framework_next_steps() {
+  local context="${1:-init}" project_dir="${2:-}"
+  case "${AGENT_FRAMEWORK:-opencode}" in
+    opencode)    opencode_next_steps "$context" "$project_dir" ;;
+    claude-code) claude_code_next_steps "$context" "$project_dir" ;;
+    grok-build)  grok_build_next_steps "$context" "$project_dir" ;;
+    *)
+      echo "ERROR: no next steps for framework: ${AGENT_FRAMEWORK:-}" >&2
+      return 1
+      ;;
+  esac
 }

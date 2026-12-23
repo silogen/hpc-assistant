@@ -32,6 +32,7 @@ from pathlib import Path
 
 from .config import Config
 from .errors import PolicyViolation
+from .schedulers import SchedulerBackend, build_scheduler
 from .mounts import MountTable
 
 # Trailing version so `python3.11` and `gcc-13` match the unversioned names below.
@@ -68,7 +69,7 @@ ESCAPE_BINARIES = frozenset(
 )
 
 # Containers do real work and are also a launcher. Both reasons point the same way.
-CONTAINER_BINARIES = frozenset({"apptainer", "docker", "podman", "singularity"})
+CONTAINER_BINARIES = frozenset({"apptainer", "docker", "enroot", "podman", "singularity"})
 
 SHELL_OPERATORS = frozenset(
     {"|", "||", "&&", "&", ";", ">", ">>", "<", "<<", "2>", "2>&1", "$(", "`"}
@@ -146,9 +147,15 @@ def truncate_output(text: str, max_bytes: int) -> tuple[str, bool]:
 
 
 class Policy:
-    def __init__(self, config: Config, mounts: MountTable | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        mounts: MountTable | None = None,
+        scheduler: SchedulerBackend | None = None,
+    ) -> None:
         self.config = config
         self.mounts = mounts or MountTable()
+        self._scheduler = scheduler or build_scheduler(config.scheduler_backend)
         self.scheduler_limiter = RateLimiter(
             config.limits.scheduler_min_interval_seconds
         )
@@ -294,7 +301,10 @@ class Policy:
         ):
             raise PolicyViolation(
                 "A command must be a non-empty list of strings.",
-                "Pass the command as argv, for example [\"squeue\", \"-u\", \"$USER\"], "
+                # Deliberately not "$USER": argv elements are never shell-expanded,
+                # so that example would teach a reader to pass something that arrives
+                # at the cluster literally.
+                "Pass the command as argv, for example [\"squeue\", \"--me\"], "
                 "not as a single shell string.",
             )
         for token in argv:
@@ -343,7 +353,10 @@ class Policy:
                 "Call the program you actually want directly, or submit the work as a "
                 "batch job where a shell is expected.",
             )
-        if canonical in {"srun", "salloc"}:
+        # From the backend, not a literal set. srun and salloc are Slurm's names for
+        # commands that hold an allocation while they run; another scheduler has its
+        # own, and hardcoding these was a Slurm-ism in a design meant to de-Slurm.
+        if canonical in self._scheduler.interactive_only:
             raise PolicyViolation(
                 f"`{binary}` holds an allocation for as long as it runs.",
                 "Use run_on_compute or sbatch, which submit a batch job and return, "
@@ -511,7 +524,16 @@ class Policy:
             )
 
     def is_scheduler_command(self, argv: list[str]) -> bool:
-        return self._binary(argv) in SCHEDULER_BINARIES
+        """Whether argv invokes the scheduler, and so is rate-limited.
+
+        The site's scheduler.command list decides, because the binaries are a
+        cluster fact: a site running something other than Slurm names its own.
+        SCHEDULER_BINARIES is the fallback for a config that declares none, which
+        is every config written before the key existed.
+        """
+        return self._binary(argv) in (
+            frozenset(self.config.scheduler_commands) or SCHEDULER_BINARIES
+        )
 
     # ── Output and audit ─────────────────────────────────────────────────────────
 

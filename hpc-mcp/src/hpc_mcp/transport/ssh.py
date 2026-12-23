@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from ..errors import TransportError
+from ..errors import ConfigError
 from .base import CommandResult
 
 # Option names that would either move authentication into this process or let a remote
@@ -132,6 +133,26 @@ def _looks_transient(detail: str) -> bool:
     if "permission denied" in lowered or "host key verification failed" in lowered:
         return False
     return any(marker in lowered for marker in TRANSIENT_FAILURES)
+
+
+def validate_host_alias(host: str) -> None:
+    """Reject anything that is not an alias from the caller's ~/.ssh/config.
+
+    This lived in the config loader, where it read as a rule about configuration. It
+    is a rule about SSH: an alias is what keeps ProxyJump, MFA, certificates and
+    ControlMaster under the user's own client, and it is why no credential is ever
+    passed through this bridge. A transport that authenticates differently — a
+    site-hosted API holding a token — has its own rules, and should not inherit this
+    one by accident.
+    """
+    if "@" in host:
+        raise ConfigError(
+            f"remote.host must be an SSH host alias, not {host!r}. Define a Host block "
+            f"in ~/.ssh/config and name it here, so authentication stays with your "
+            f"ssh-agent and no credential is ever passed through this bridge."
+        )
+    if any(c.isspace() for c in host):
+        raise ConfigError(f"remote.host must not contain whitespace, got {host!r}.")
 
 
 class SSHTransport:

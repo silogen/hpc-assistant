@@ -187,6 +187,22 @@ class TestComputeStaysOffTheLoginNode:
             policy.validate_argv([binary, "--version"], tool="run_command")
         assert "run_on_compute" in str(caught.value)
 
+    @pytest.mark.parametrize(
+        "binary", ["singularity", "apptainer", "docker", "podman", "enroot"]
+    )
+    def test_container_runtimes_are_refused_on_the_login_node(self, policy, binary):
+        with pytest.raises(PolicyViolation) as caught:
+            policy.validate_argv([binary, "run", "image"], tool="run_command")
+        assert "run_on_compute" in str(caught.value)
+
+    def test_enroot_is_allowed_when_bound_for_a_batch_script(self, policy):
+        # enroot is a container runtime, so a job is where one belongs.
+        policy.validate_argv(
+            ["enroot", "import", "docker://rocm/pytorch"],
+            tool="run_on_compute",
+            enforce_placement=False,
+        )
+
     @pytest.mark.parametrize("binary", ["bash", "sh", "env", "xargs", "nohup", "timeout"])
     def test_launchers_are_refused_because_they_bypass_every_other_check(
         self, policy, binary
@@ -588,6 +604,47 @@ class TestLocalPaths:
             policy.assert_local_disk(mount / "src" / "main.c")
         assert "network filesystem" in str(caught.value)
         assert policy.workspace_is_remote() is False
+
+
+class TestSchedulerClassification:
+    """Which binaries count as scheduler calls, and so get rate-limited.
+
+    The list used to be hardcoded Slurm names, so `scheduler.command` in site.conf
+    was rendered into .hpc-assistant.json and then read by nothing: a site running
+    another scheduler declared its commands and the bridge still rate-limited
+    Slurm's.
+    """
+
+    @pytest.fixture
+    def other_scheduler(self, tmp_path):
+        import json
+
+        from hpc_mcp.config import load_config
+        from hpc_mcp.mounts import MountTable
+        from hpc_mcp.policy import Policy
+        from conftest import config_document
+
+        document = config_document()
+        document["file_access"]["local_root"] = str(tmp_path)
+        document["scheduler"] = {"backend": "slurm", "commands": ["qstat", "qsub"]}
+        path = tmp_path / ".hpc-assistant.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return Policy(load_config(path), mounts=MountTable(entries=[]))
+
+    def test_a_site_declaring_its_own_commands_is_believed(self, other_scheduler):
+        assert other_scheduler.is_scheduler_command(["qstat", "-u", "me"])
+        assert other_scheduler.is_scheduler_command(["qsub", "job.sh"])
+
+    def test_slurm_names_are_not_privileged_on_a_site_that_declares_others(
+        self, other_scheduler
+    ):
+        assert not other_scheduler.is_scheduler_command(["squeue", "--me"])
+
+    def test_a_config_declaring_nothing_falls_back_to_slurm(self, policy):
+        """Every config written before the key existed declares none."""
+        assert policy.is_scheduler_command(["squeue", "--me"])
+        assert policy.is_scheduler_command(["sbatch", "job.sh"])
+        assert not policy.is_scheduler_command(["qstat"])
 
 
 class TestRateLimiting:

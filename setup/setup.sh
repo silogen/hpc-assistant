@@ -28,7 +28,14 @@ echo ""
 select_hpc_site
 echo ""
 
-# ── 3. Quick-start defaults ──────────────────────────────────────────────────
+# ── 3. Agent framework ───────────────────────────────────────────────────────
+# Before inference, so a framework that brings its own models never collects a
+# credential or starts the proxy — including when the site defaults are accepted.
+
+select_agent_framework
+echo ""
+
+# ── 4. Quick-start defaults ──────────────────────────────────────────────────
 
 echo "Default settings for ${HPC_SITE}:"
 if [[ "${SITE_KB_BACKEND:-}" == "local-chroma" ]]; then
@@ -37,29 +44,33 @@ if [[ "${SITE_KB_BACKEND:-}" == "local-chroma" ]]; then
 elif [[ "${SITE_KB_BACKEND:-}" == "none" ]]; then
   echo "  Knowledge base : none (site skills only; no knowledge-base server)"
 else
-  echo "  Knowledge base : LUMI AI Factory remote MCP (lumi-aif)"
+  echo "  Knowledge base : ${SITE_REMOTE_MCP_DESCRIPTION:-remote MCP} (${SITE_REMOTE_MCP_NAME:-unknown})"
 fi
-case "${SITE_DEFAULT_INFERENCE:-aitta}" in
-  anthropic)
-    echo "  Inference      : Anthropic API"
-    echo "    Base URL     : https://api.anthropic.com"
-    echo "    Model        : claude-sonnet-4-6"
-    ;;
-  *)
-    echo "  Inference      : Aitta"
-    echo "    API base URL : https://aitta-api.csc.fi/openai/v1"
-    echo "    Model        : openai/gpt-oss-120b"
-    ;;
-esac
+if framework_brings_own_models; then
+  echo "  Inference      : $(framework_inference_summary)"
+else
+  # From the site, not a two-armed case over hardcoded values: a site declaring
+  # custom-openai used to fall through and be advertised as Aitta.
+  inference_defaults "${SITE_DEFAULT_INFERENCE:-anthropic}"
+  echo "  Inference      : $(inference_label "${SITE_DEFAULT_INFERENCE:-anthropic}")"
+  echo "    API base URL : ${INF_API_BASE}"
+  echo "    Model        : ${INF_MODEL}"
+fi
 echo ""
 read -rp "Use these defaults? [Y/n]: " choice
 case "$choice" in
   ""|Y|y) USE_DEFAULTS="true" ;;
   *)      USE_DEFAULTS="false" ;;
 esac
+# Declining the defaults means the answers that follow should be used. Without this
+# the wizard still copied the site's finished opencode.json, discarding the endpoint
+# and model the user had just typed — the exact coupling splitting the flag was meant
+# to remove.
+USE_SITE_FILES="$USE_DEFAULTS"
+export USE_SITE_FILES
 echo ""
 
-# ── 4. Knowledge-base backend ────────────────────────────────────────────────
+# ── 5. Knowledge-base backend ────────────────────────────────────────────────
 # Sites with a managed remote MCP (e.g. LUMI) always use it — don't ask.
 
 if [[ -n "${SITE_KB_BACKEND:-}" ]]; then
@@ -73,22 +84,53 @@ else
   echo ""
 fi
 
-# ── 5. Inference backend ─────────────────────────────────────────────────────
+# ── 6. Inference backend ─────────────────────────────────────────────────────
 
-if [[ "$USE_DEFAULTS" == "true" ]]; then
-  case "${SITE_DEFAULT_INFERENCE:-aitta}" in
+if framework_assign_own_inference; then
+  : # The framework brings its own models. Nothing here is asked or started.
+elif [[ "$USE_DEFAULTS" == "true" ]]; then
+  # The backend and its values both come from the site. Accepting the defaults should
+  # give what the previous screen advertised, so this resolves them the same way.
+  INFERENCE_BACKEND="${SITE_DEFAULT_INFERENCE:-anthropic}"
+  inference_defaults "$INFERENCE_BACKEND"
+  case "$INFERENCE_BACKEND" in
     anthropic)
-      INFERENCE_BACKEND="anthropic"
-      ANTHROPIC_BASE_URL="https://api.anthropic.com"
-      ANTHROPIC_MODEL="claude-sonnet-4-6"
+      ANTHROPIC_BASE_URL="$INF_API_BASE"
+      ANTHROPIC_MODEL="$INF_MODEL"
       read_secret "Anthropic API key: " ANTHROPIC_API_KEY
       ;;
-    *)
-      INFERENCE_BACKEND="aitta"
-      AITTA_API_BASE="https://aitta-api.csc.fi/openai/v1"
-      TARGET_MODEL="openai/gpt-oss-120b"
-      PROXY_PORT="8001"
+    aitta)
+      AITTA_API_BASE="$INF_API_BASE"
+      TARGET_MODEL="$INF_MODEL"
+      PROXY_PORT="$INF_PROXY_PORT"
       read_secret "Aitta API token: " AITTA_TOKEN
+      ;;
+    custom-openai)
+      # A site may default to its own endpoint, but only if it says which model —
+      # there is no conventional default for someone else's server. Erroring here
+      # beats dropping the user into the full three-way menu they just declined: that
+      # would re-offer backends they did not ask about, and the answers would then be
+      # discarded, because accepting defaults also means copying the site's shipped
+      # agent config.
+      if [[ -z "$INF_MODEL" ]]; then
+        echo "ERROR: this site declares defaults.inference = custom-openai but no" >&2
+        echo "       defaults.inference.model, so there is no endpoint to default to." >&2
+        echo "       Add that key to its site.conf, or answer n to configure by hand." >&2
+        exit 1
+      fi
+      CUSTOM_API_BASE="$INF_API_BASE"
+      CUSTOM_MODEL="$INF_MODEL"
+      PROXY_PORT="$INF_PROXY_PORT"
+      read_secret "API key (blank if the endpoint needs none): " CUSTOM_API_KEY
+      CUSTOM_API_KEY="${CUSTOM_API_KEY:-$PLACEHOLDER_API_KEY}"
+      ;;
+    *)
+      # The old code fell through to aitta, so a typo in defaults.inference produced a
+      # working config for the wrong backend. Now it stops, because nothing after this
+      # point would prompt for a credential or write a provider block.
+      echo "ERROR: unknown defaults.inference '$INFERENCE_BACKEND' in this site." >&2
+      echo "       Expected: anthropic, aitta, or custom-openai." >&2
+      exit 1
       ;;
   esac
   echo ""
@@ -96,11 +138,6 @@ else
   select_inference_backend
   echo ""
 fi
-
-# ── 6. Agent framework ───────────────────────────────────────────────────────
-
-select_agent_framework
-echo ""
 
 # ── 7. Optional skills ───────────────────────────────────────────────────────
 # Asked even when using site defaults so GEAK and similar extras stay opt-in.
@@ -110,7 +147,7 @@ select_optional_skills
 
 # ── 8. Paths ─────────────────────────────────────────────────────────────────
 
-if [[ "$KB_BACKEND" == "local-chroma" ]] || uses_litellm_proxy; then
+if uses_local_chroma || uses_litellm_proxy; then
   detect_container_runtime
   echo "Container runtime: $CONTAINER_RT"
   echo ""
@@ -121,8 +158,8 @@ echo "Build instructions are in the README. Provide paths to pre-built SIF files
 echo ""
 
 if [[ "$USE_DEFAULTS" == "true" ]]; then
-  # The proxy is only for an OpenAI-compatible backend behind Claude Code.
-  # Anthropic (Frontier's default) talks to the API directly.
+  # The proxy is only for an OpenAI-compatible backend behind a framework that
+  # does not speak that API. Anthropic (Frontier's default) talks to the API directly.
   if uses_litellm_proxy; then
     read -rp "Path to aitta-proxy.sif [$DEFAULT_SIF_DIR/aitta-proxy.sif]: " INPUT
     AITTA_PROXY_SIF="${INPUT:-$DEFAULT_SIF_DIR/aitta-proxy.sif}"
@@ -131,11 +168,11 @@ if [[ "$USE_DEFAULTS" == "true" ]]; then
   fi
   # A site pinned to local-chroma (Frontier) still needs these paths when the
   # user accepts defaults; otherwise the docs clone has nowhere to go.
-  if [[ "$KB_BACKEND" == "local-chroma" ]]; then
+  if uses_local_chroma; then
     BUILD_DB_SIF="$DEFAULT_SIF_DIR/build-db.sif"
     CHROMA_MCP_SIF="$DEFAULT_SIF_DIR/chroma-mcp.sif"
-    CHROMA_DATA_DIR="$DEFAULT_CHROMA_DATA_DIR"
-    DOCS_DIR="$DEFAULT_DOCS_DIR"
+    CHROMA_DATA_DIR="$(site_chroma_data_dir)"
+    DOCS_DIR="$(site_docs_dir)"
   else
     BUILD_DB_SIF=""
     CHROMA_MCP_SIF=""
@@ -150,7 +187,7 @@ else
     AITTA_PROXY_SIF=""
   fi
 
-  if [[ "$KB_BACKEND" == "local-chroma" ]]; then
+  if uses_local_chroma; then
     read -rp "Path to build-db.sif [$DEFAULT_SIF_DIR/build-db.sif]: " INPUT
     BUILD_DB_SIF="${INPUT:-$DEFAULT_SIF_DIR/build-db.sif}"
 
@@ -160,11 +197,11 @@ else
     echo ""
     echo "── Data directories ──"
 
-    read -rp "Path for chroma database [$DEFAULT_CHROMA_DATA_DIR]: " INPUT
-    CHROMA_DATA_DIR="${INPUT:-$DEFAULT_CHROMA_DATA_DIR}"
+    read -rp "Path for chroma database [$(site_chroma_data_dir)]: " INPUT
+    CHROMA_DATA_DIR="${INPUT:-$(site_chroma_data_dir)}"
 
-    read -rp "Path for documentation clone [$DEFAULT_DOCS_DIR]: " INPUT
-    DOCS_DIR="${INPUT:-$DEFAULT_DOCS_DIR}"
+    read -rp "Path for documentation clone [$(site_docs_dir)]: " INPUT
+    DOCS_DIR="${INPUT:-$(site_docs_dir)}"
   else
     BUILD_DB_SIF=""
     CHROMA_MCP_SIF=""
@@ -186,6 +223,9 @@ if [[ "$KB_BACKEND" == "remote-mcp" ]]; then
   echo "Skipping local docs clone, build-db, and chroma-mcp instance."
 elif [[ "$KB_BACKEND" == "none" ]]; then
   echo "No knowledge-base server for $HPC_SITE. The agent uses the installed site skills."
+elif ! uses_local_chroma; then
+  echo "$AGENT_FRAMEWORK is not connected to a local ChromaDB, so the knowledge base is not"
+  echo "built. Skipping local docs clone, build-db, and chroma-mcp instance."
 else
   DOCS_SOURCE_DIR="$DOCS_DIR"
   if [[ -n "$SITE_DOCS_SUBPATH" ]]; then
@@ -239,7 +279,7 @@ echo ""
 echo "── Starting services ──"
 mkdir -p "$LOG_DIR"
 
-if [[ "$KB_BACKEND" == "local-chroma" ]]; then
+if uses_local_chroma; then
   if [[ -f "$CHROMA_MCP_SIF" ]]; then
     start_chroma_mcp
   else
@@ -254,7 +294,7 @@ if uses_litellm_proxy; then
     echo "  WARNING: aitta-proxy.sif not found — skipping. Build it first (see README)."
   fi
 elif [[ "$INFERENCE_BACKEND" == "aitta" ]] || [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
-  echo "  OpenCode talks OpenAI API natively — aitta-proxy not needed."
+  framework_proxy_unused_note
 fi
 echo ""
 
@@ -265,19 +305,7 @@ echo "── Configuring agent framework ──"
 export SETUP_DIR="$SCRIPT_DIR"
 FORCE_CONFIG_OVERWRITE=true
 
-if [[ "$AGENT_FRAMEWORK" == "claude-code" ]]; then
-  echo "Setting up Claude Code skills and MCP..."
-  configure_claude_code_project "$PROJECT_DIR"
-
-elif [[ "$AGENT_FRAMEWORK" == "opencode" ]]; then
-  echo "Setting up OpenCode skills, rules, and MCP..."
-  configure_opencode_project "$PROJECT_DIR"
-
-else
-  echo "Generic agent framework selected."
-  echo "Skills are available in: $SKILLS_DIR"
-  echo "Configure your agent to use the chroma MCP and skills directory as needed."
-fi
+configure_agent_project "$PROJECT_DIR" announce
 echo ""
 
 # ── 12. Save configuration ───────────────────────────────────────────────────
@@ -303,7 +331,7 @@ elif [[ "$KB_BACKEND" == "none" ]]; then
 else
   echo "                    chroma data: $CHROMA_DATA_DIR"
 fi
-echo "  Inference       : $INFERENCE_BACKEND"
+echo "  Inference       : $(inference_summary)"
 if [[ "$INFERENCE_BACKEND" == "custom-openai" ]]; then
   echo "                    $CUSTOM_API_BASE ($CUSTOM_MODEL)"
 fi
@@ -318,16 +346,4 @@ if uses_litellm_proxy; then
   echo "  Inference proxy : ${PROXY_HOST:-unknown}:${PROXY_PORT:-8001}"
 fi
 echo ""
-echo "To launch the assistant:"
-echo "  bash $SCRIPT_DIR/launch.sh"
-echo ""
-if [[ "$AGENT_FRAMEWORK" == "claude-code" ]]; then
-  echo "Or use Claude Code directly from the project directory:"
-  echo "  cd $PROJECT_DIR && claude"
-  echo ""
-  echo "From any other directory, add this project as context:"
-  echo "  claude --add-dir $PROJECT_DIR"
-elif [[ "$AGENT_FRAMEWORK" == "opencode" ]]; then
-  echo "Or use OpenCode directly from the project directory:"
-  echo "  cd $PROJECT_DIR && opencode"
-fi
+framework_next_steps setup

@@ -44,8 +44,9 @@ Every other option is passed through to `hpc-assistant-init --local`, including:
   --account NAME           Slurm account to bill jobs to
   --file-access MODE       rsync (default and only supported mode)
   --partition NAME         Default Slurm partition
-  --framework NAME         opencode (default) or claude-code
-  --inference NAME         anthropic (default), aitta, or custom-openai
+  --framework NAME         opencode (default), claude-code, or grok-build
+  --inference NAME         anthropic, aitta, or custom-openai (default: the
+                           site's defaults.inference; not for grok-build)
   -d, --dir DIR            Project directory
   -f, --force              Overwrite existing project config files
   --with-skill NAME        Opt in to an optional skill (repeatable), e.g. geak-optimization

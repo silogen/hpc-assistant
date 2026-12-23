@@ -30,7 +30,7 @@ LOCAL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXCLUDES=(
   ".git/" ".hpc-assistant/" ".venv/" "__pycache__/" "*.py[cod]"
   "build/" "*.o" "*.so" "*.sif" "slurm-*.out" "slurm-*.err"
-  ".opencode/" ".claude/" "AGENTS.md" "CLAUDE.md"
+  ".opencode/" ".claude/" ".cursor/" "AGENTS.md" "CLAUDE.md"
   "opencode.json" ".mcp.json" ".hpc-assistant.json" "sync-to-remote.sh"
   ".axis-sandbox.sb"
 )

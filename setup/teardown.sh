@@ -55,49 +55,16 @@ echo ""
 
 echo "── Removing agent framework integration ──"
 
-# Claude Code
-if command -v claude &>/dev/null; then
-  echo "  Removing knowledge-base MCP registrations from Claude Code..."
-  claude mcp remove chroma 2>/dev/null && echo "  Removed chroma MCP" || echo "  chroma MCP not registered (skipped)"
-  # Remove any per-site remote MCP that setup.sh may have added.
-  for mcp_name in lumi-aif; do
-    claude mcp remove "$mcp_name" 2>/dev/null \
-      && echo "  Removed $mcp_name MCP" \
-      || echo "  $mcp_name MCP not registered (skipped)"
-  done
-else
-  echo "  Claude Code not found (skipped)"
-fi
-
-# Remove only what setup generated (skills + CLAUDE.md). The committed
-# .claude/settings.json (and the .claude/ dir itself) is left in place.
-if [[ -d "$PROJECT_DIR/.claude/skills" ]]; then
-  rm -rf "$PROJECT_DIR/.claude/skills"
-  echo "  Removed $PROJECT_DIR/.claude/skills/"
-  rmdir "$PROJECT_DIR/.claude" 2>/dev/null && echo "  Removed empty $PROJECT_DIR/.claude/" || true
-fi
-
-if [[ -f "$PROJECT_DIR/CLAUDE.md" ]]; then
-  rm -f "$PROJECT_DIR/CLAUDE.md"
-  echo "  Removed $PROJECT_DIR/CLAUDE.md"
-fi
-
-# OpenCode — remove generated skills; drop .opencode/ only if it ends up empty.
-if [[ -d "$PROJECT_DIR/.opencode/skills" ]]; then
-  rm -rf "$PROJECT_DIR/.opencode/skills"
-  echo "  Removed $PROJECT_DIR/.opencode/skills/"
-  rmdir "$PROJECT_DIR/.opencode" 2>/dev/null && echo "  Removed empty $PROJECT_DIR/.opencode/" || true
-fi
-
-if [[ -f "$PROJECT_DIR/AGENTS.md" ]]; then
-  rm -f "$PROJECT_DIR/AGENTS.md"
-  echo "  Removed $PROJECT_DIR/AGENTS.md"
-fi
-
-if [[ -f "$PROJECT_DIR/opencode.json" ]]; then
-  rm -f "$PROJECT_DIR/opencode.json"
-  echo "  Removed $PROJECT_DIR/opencode.json"
-fi
+# Every framework, not the one named in config.env: a project can hold files from
+# more than one, and this is a full uninstall.
+remove_claude_code_project "$PROJECT_DIR"
+remove_opencode_project "$PROJECT_DIR"
+# This one parses JSON the user can edit and stops rather than guess. Refusing the
+# project's files must not also abandon the credentials and config below.
+remove_grok_build_project "$PROJECT_DIR" || {
+  echo "  WARNING: left the Grok Build files in place; .cursor/ holds JSON the guard" >&2
+  echo "           could not read. Fix that file and re-run to remove them." >&2
+}
 echo ""
 
 # ── 3. Remove knowledge base and documentation ──────────────────────────────
@@ -105,30 +72,70 @@ echo ""
 echo "── Removing data ──"
 
 if [[ "${KB_BACKEND:-local-chroma}" == "remote-mcp" ]]; then
-  echo "  Knowledge base was a remote MCP (${REMOTE_MCP_URL:-unknown}); nothing local to remove."
+  # SITE_REMOTE_MCP_URL is not set here: teardown never calls get_site_config, and
+  # save_config stopped persisting the URL on the grounds that it is a cluster fact.
+  # This printed "unknown" every time. The registrations removed above are the part
+  # that matters, so say that instead of naming a URL we do not have.
+  echo "  Knowledge base was a remote MCP; nothing local to remove."
 fi
 
-# Always try the well-known local paths in case a previous run used them.
-CHROMA_DIR="${CHROMA_DATA_DIR:-$DEFAULT_CHROMA_DATA_DIR}"
-if [[ -n "$CHROMA_DIR" ]] && [[ -d "$CHROMA_DIR" ]]; then
-  rm -rf "$CHROMA_DIR"
-  echo "  Removed chroma data: $CHROMA_DIR"
-else
-  echo "  No chroma data found (skipped)"
+# Always try the well-known local paths in case a previous run used them. That
+# includes the shared, pre-namespacing location: installs older than per-site
+# directories wrote $DEFAULT_DATA_DIR/chroma_data itself, and only a config.env
+# carrying an explicit CHROMA_DATA_DIR would have reached it.
+# Every site, not just the configured one: this is a full uninstall, and it also
+# deletes the config directory and credentials outright. Leaving another site's
+# index behind would contradict the banner.
+removed_chroma=false
+LEGACY_CHROMA="$DEFAULT_DATA_DIR/chroma_data"
+
+# An explicit CHROMA_DATA_DIR from config.env can point anywhere, so honour it first.
+if [[ -n "${CHROMA_DATA_DIR:-}" && -d "${CHROMA_DATA_DIR}" ]]; then
+  rm -rf "${CHROMA_DATA_DIR}"
+  echo "  Removed chroma data: ${CHROMA_DATA_DIR}"
+  removed_chroma=true
 fi
 
-DOCS="${DOCS_DIR:-$DEFAULT_DOCS_DIR}"
+# Then every per-site index under the shared parent.
+if [[ -d "$LEGACY_CHROMA" ]]; then
+  for site_index in "$LEGACY_CHROMA"/*; do
+    [[ -d "$site_index" ]] || continue
+    rm -rf "$site_index"
+    echo "  Removed chroma data: $site_index"
+    removed_chroma=true
+  done
+  # Installs older than per-site namespacing wrote the index into chroma_data
+  # itself, so the parent may hold one directly as well.
+  if [[ -f "$LEGACY_CHROMA/chroma.sqlite3" ]]; then
+    echo "  Removed chroma data: $LEGACY_CHROMA (pre-namespacing layout)"
+    removed_chroma=true
+  fi
+  rm -rf "$LEGACY_CHROMA"
+fi
+[[ "$removed_chroma" == "true" ]] || echo "  No chroma data found (skipped)"
+
 # Only remove a clone. DOCS_DIR is free text from the setup prompt, so it can
 # name a directory of hand-written files -- the repository's own docs/ among
 # them. A clone always has .git; that is what makes this safe to rm -rf.
-if [[ -n "$DOCS" ]] && [[ -d "$DOCS" ]] && [[ -d "$DOCS/.git" ]]; then
-  rm -rf "$DOCS"
-  echo "  Removed documentation: $DOCS"
-elif [[ -n "$DOCS" ]] && [[ -d "$DOCS" ]]; then
-  echo "  Left $DOCS alone: not a documentation clone (no .git)"
-else
-  echo "  No documentation found (skipped)"
-fi
+# The second path is the pre-namespacing location, for the same reason as chroma.
+# Every site's clone, for the same reason as the indexes above. Only a clone is
+# removed: DOCS_DIR is free text from the setup prompt and can name a directory of
+# hand-written files. A clone always has .git; that is what makes this safe.
+removed_docs=false
+for DOCS in "${DOCS_DIR:-}" "$DEFAULT_DATA_DIR/docs"/* "$DEFAULT_DATA_DIR/docs"; do
+  [[ -n "$DOCS" && -d "$DOCS" ]] || continue
+  if [[ -d "$DOCS/.git" ]]; then
+    rm -rf "$DOCS"
+    echo "  Removed documentation: $DOCS"
+    removed_docs=true
+  elif [[ "$DOCS" != "$DEFAULT_DATA_DIR/docs" ]]; then
+    echo "  Left $DOCS alone: not a documentation clone (no .git)"
+    removed_docs=true
+  fi
+done
+rmdir "$DEFAULT_DATA_DIR/docs" 2>/dev/null \
+  && echo "  Removed empty $DEFAULT_DATA_DIR/docs" || true
+[[ "$removed_docs" == "true" ]] || echo "  No documentation found (skipped)"
 echo ""
 
 # ── 4. Remove configuration and credentials ──────────────────────────────────
@@ -166,7 +173,7 @@ echo "╚═══════════════════════�
 echo ""
 echo "Removed:"
 echo "  - Singularity instances (aitta-proxy, chroma-mcp)"
-echo "  - Generated agent config (.claude/skills/, .opencode/skills/, CLAUDE.md, AGENTS.md, opencode.json)"
+echo "  - Generated agent config (.claude/skills/, .opencode/skills/, .cursor/skills/, CLAUDE.md, AGENTS.md, opencode.json)"
 echo "  - Knowledge base (chroma data)"
 echo "  - Documentation clone"
 echo "  - Config and credentials (~/.config/hpc-assistant/)"

@@ -42,7 +42,8 @@ from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from hpc_mcp.config import Config, load_config  # noqa: E402
 from hpc_mcp.errors import HpcMcpError  # noqa: E402
 from hpc_mcp.server import build_server  # noqa: E402
-from hpc_mcp.transport import SSHTransport  # noqa: E402
+from hpc_mcp.transport.base import Transport  # noqa: E402
+from hpc_mcp.transport.factory import build_transport  # noqa: E402
 
 PASS = "pass"
 FAIL = "FAIL"
@@ -75,7 +76,7 @@ class Validator:
     config: Config
     server: object
     session: object
-    transport: SSHTransport
+    transport: Transport
     args: argparse.Namespace
     results: list[Result] = field(default_factory=list)
     scratch: str = ""
@@ -601,7 +602,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def main_async(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    transport = SSHTransport(config.remote.host)
+    # Through the factory, like every other construction site: this one was missed
+    # when transport selection became a site property, so it reached the cluster over
+    # SSH whatever the site declared, and skipped validate_host_alias with it.
+    transport = build_transport(config.transport, host=config.remote.host)
     server, session = build_server(config, transport=transport)
     validator = Validator(config, server, session, transport, args)
     try:

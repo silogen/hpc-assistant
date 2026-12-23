@@ -25,6 +25,8 @@ from ..errors import PolicyViolation
 from ..preamble import build_batch_script
 from ..session import Session
 
+# Kept for callers that import it. The authority is the scheduler backend's
+# terminal_states, which a non-Slurm scheduler supplies for itself.
 TERMINAL_STATES = frozenset(
     {
         "BOOT_FAIL",
@@ -60,7 +62,7 @@ def _parse_scontrol_job(text: str) -> tuple[str, str | None] | None:
 
 
 async def query_state(session: Session, job_id: str) -> tuple[str, str | None]:
-    """Return (state, exit_code). squeue first, then sacct, then scontrol.
+    """Return (state, exit_code). Queue first, then accounting, then detail.
 
     squeue knows about pending and running jobs; a finished job disappears from it.
     sacct is the usual source for how it ended, but sites without slurmdbd have no
@@ -68,22 +70,25 @@ async def query_state(session: Session, job_id: str) -> tuple[str, str | None]:
     for MinJobAge after it finishes. UNKNOWN means none of the three had an answer
     yet — it is not a terminal state.
     """
-    live = await session.execute(
-        ["squeue", "-h", "-j", job_id, "-o", "%T"], tool="await_job"
-    )
-    state = live.stdout.strip().splitlines()
-    if live.ok and state:
-        return state[0].strip(), None
+    backend = session.scheduler
 
-    record = await session.execute(
-        ["sacct", "-n", "-P", "-j", job_id, "-o", "State,ExitCode"], tool="await_job"
-    )
-    if record.ok:
-        for line in record.stdout.splitlines():
-            fields = line.split("|")
-            if len(fields) >= 2 and fields[0].strip():
-                # "CANCELLED by 12345" is a state; keep the first word.
-                return fields[0].strip().split()[0], fields[1].strip()
+    queue_argv = backend.queue_state_argv(job_id)
+    if queue_argv is not None:
+        live = await session.execute(queue_argv, tool="await_job")
+        if live.ok:
+            state = backend.parse_queue_state(live.stdout)
+            if state:
+                return state, None
+
+    # None here means the site has no accounting database to ask, which it declares
+    # rather than failing.
+    accounting_argv = backend.accounting_argv(job_id)
+    if accounting_argv is not None:
+        record = await session.execute(accounting_argv, tool="await_job")
+        if record.ok:
+            parsed = backend.parse_accounting(record.stdout)
+            if parsed is not None:
+                return parsed
 
     detail = await session.execute(
         ["scontrol", "show", "job", job_id], tool="await_job"
@@ -113,7 +118,7 @@ async def wait_for_job(
         checks += 1
         elapsed = time.monotonic() - started
 
-        if state in TERMINAL_STATES:
+        if state in session.scheduler.terminal_states:
             return {
                 "job_id": job_id,
                 "state": state,
@@ -253,21 +258,26 @@ def register(server, session: Session) -> None:
         await remote_fs.write_file(session, script_path, script)
 
         remote_script = session.policy.normalize_remote_path(script_path, write=True)
-        preflight = await session.execute(
-            ["sbatch", "--test-only", remote_script], tool="run_on_compute"
-        )
-        if not preflight.ok:
-            return {
-                "submitted": False,
-                "script": remote_script,
-                "scheduler_says": (preflight.stderr or preflight.stdout).strip(),
-                "note": "The scheduler rejected the request, so nothing was submitted.",
-            }
+
+        # None means this scheduler has no dry run — spur has no --test-only
+        # equivalent. That means submit without one, not refuse.
+        preflight_argv = session.scheduler.preflight_argv(remote_script)
+        if preflight_argv is not None:
+            preflight = await session.execute(preflight_argv, tool="run_on_compute")
+            if not preflight.ok:
+                return {
+                    "submitted": False,
+                    "script": remote_script,
+                    "scheduler_says": (preflight.stderr or preflight.stdout).strip(),
+                    "note": "The scheduler rejected the request, so nothing was submitted.",
+                }
 
         submitted = await session.execute(
-            ["sbatch", "--parsable", remote_script], tool="run_on_compute", check=True
+            session.scheduler.submit_argv(remote_script),
+            tool="run_on_compute",
+            check=True,
         )
-        job_id = submitted.stdout.strip().split(";")[0]
+        job_id = session.scheduler.parse_job_id(submitted.stdout)
         log_path = output_pattern.replace("%j", job_id)
 
         result: dict = {

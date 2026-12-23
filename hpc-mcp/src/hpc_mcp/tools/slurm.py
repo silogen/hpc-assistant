@@ -29,6 +29,12 @@ def register(server, session: Session) -> None:
             partition: Restrict to one partition. Omit for all partitions.
             summarize: Group nodes by state instead of listing them individually.
         """
+        # --summarize is Slurm's spelling and spur rejects it. An earlier attempt to
+        # make this portable dropped the flag and relied on spur's sinfo being grouped
+        # by default — which inverted the behaviour on Slurm, where bare sinfo lists
+        # nodes individually. The tool promised grouped output and stopped delivering
+        # it. Correctness on the scheduler we actually run wins; making this portable
+        # needs a backend method, not a cleverer default.
         argv = ["sinfo"]
         if summarize:
             argv.append("--summarize")
@@ -48,13 +54,18 @@ def register(server, session: Session) -> None:
             job_id: Show a single job.
             user: Show another user's jobs. Omit for your own.
         """
-        argv = ["squeue", "-o", _SQUEUE_FORMAT]
+        # --jobs is portable; --job is the Slurm-only spelling of the same request.
         if job_id:
-            argv += ["--job", _validate_job_id(job_id)]
+            argv = ["squeue", "-o", _SQUEUE_FORMAT, "--jobs", _validate_job_id(job_id)]
         elif user:
-            argv += ["--user", user]
+            argv = ["squeue", "-o", _SQUEUE_FORMAT, "--user", user]
         else:
-            argv.append("--me")
+            # The own-jobs case has no portable spelling, so the backend supplies it.
+            # ["--user", "$USER"] would be shlex-quoted into the dispatched script and
+            # arrive literal, because argv elements are never shell-expanded by design,
+            # and the remote username is not something the bridge knows: remote.host is
+            # an alias and the user comes from the caller's ssh config.
+            argv = session.scheduler.own_jobs_argv(_SQUEUE_FORMAT)
         outcome = await session.execute(argv, tool="squeue", check=True)
         return outcome.stdout or "No matching jobs in the queue."
 
@@ -76,6 +87,8 @@ def register(server, session: Session) -> None:
         else:
             if days < 1:
                 raise PolicyViolation("days must be at least 1.")
+            # --allocations is Slurm-only, and kept: without it every job also lists
+            # its .batch and .extern rows, tripling the output. Same call as sinfo above.
             argv += ["--starttime", f"now-{int(days)}days", "--allocations"]
         outcome = await session.execute(argv, tool="sacct", check=True)
         return outcome.stdout or "No accounting records matched."
@@ -102,7 +115,9 @@ def register(server, session: Session) -> None:
             job_id: The job to cancel.
         """
         job = _validate_job_id(job_id)
-        outcome = await session.execute(["scancel", job], tool="scancel")
+        outcome = await session.execute(
+            session.scheduler.cancel_argv(job), tool="scancel"
+        )
         if not outcome.ok:
             return f"scancel failed (exit {outcome.exit_code}): {outcome.stderr.strip()}"
         return f"Cancelled job {job}."
@@ -118,7 +133,7 @@ def register(server, session: Session) -> None:
     ) -> str:
         """Submit a batch script that already exists on the cluster. Does not wait.
 
-        Runs `sbatch --test-only` first and reports what the scheduler says before
+        Runs the scheduler's dry run first, when it has one, and reports what it says before
         submitting, so a request that would be rejected or would sit in the queue for a
         week is visible before it is made rather than after. After a successful submit,
         report the job id and stop. Do not call await_job. Do not poll squeue.
@@ -151,23 +166,35 @@ def register(server, session: Session) -> None:
             raise PolicyViolation(str(exc)) from exc
         overrides.extend(extras)
 
-        preflight = await session.execute(
-            ["sbatch", "--test-only", *overrides, path], tool="sbatch_preflight"
-        )
-        # --test-only reports on stderr and exits non-zero when the request is invalid.
-        verdict = (preflight.stderr or preflight.stdout).strip()
-        if not preflight.ok:
+        backend = session.scheduler
+        preflight_argv = backend.preflight_argv(path, tuple(overrides))
+
+        verdict = ""
+        if preflight_argv is not None:
+            preflight = await session.execute(preflight_argv, tool="sbatch_preflight")
+            # A dry run reports on stderr and exits non-zero when the request is invalid.
+            verdict = (preflight.stderr or preflight.stdout).strip()
+            if not preflight.ok:
+                return (
+                    f"The scheduler rejected this request, so nothing was submitted:\n"
+                    f"{verdict}"
+                )
+            if dry_run:
+                return f"Dry run — not submitted. The scheduler would accept it:\n{verdict}"
+        elif dry_run:
+            # Declared rather than silently submitted: a scheduler with no dry run
+            # cannot answer this question, and pretending otherwise would submit work
+            # the caller explicitly asked not to run.
             return (
-                f"The scheduler rejected this request, so nothing was submitted:\n"
-                f"{verdict}"
+                "This scheduler has no dry run, so the request cannot be checked "
+                "without submitting it. Re-run without dry_run to submit."
             )
-        if dry_run:
-            return f"Dry run — not submitted. The scheduler would accept it:\n{verdict}"
 
         outcome = await session.execute(
-            ["sbatch", "--parsable", *overrides, path], tool="sbatch", check=True
+            backend.submit_argv(path, tuple(overrides)), tool="sbatch", check=True
         )
-        job_id = outcome.stdout.strip().split(";")[0]
+        job_id = backend.parse_job_id(outcome.stdout)
+        verdict = verdict or "not checked (this scheduler has no dry run)"
         return (
             f"Submitted job {job_id}.\nPre-flight said: {verdict}\n"
             "Not waiting. Report the job id and stop. Check with squeue or sacct "

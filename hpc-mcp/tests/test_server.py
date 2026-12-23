@@ -182,3 +182,24 @@ class TestSbatchPreflight:
         server, _ = build_server(config, transport=transport)
         run(server.call_tool("sbatch", {"script_path": "run.sbatch"}))
         assert "--account" not in transport.scripts[0]
+
+
+class TestSacctFlags:
+    # --allocations suppresses Slurm's .batch/.extern rows. Dropped once for
+    # portability; restored because it tripled output on the only scheduler we run.
+    def test_a_listing_asks_only_for_allocations(self, config):
+        transport = RecordingTransport(
+            [CommandResult(exit_code=0, stdout="", stderr="", duration_seconds=0.0)]
+        )
+        server, _ = build_server(config, transport=transport)
+        run(server.call_tool("sacct", {}))
+        assert "--allocations" in transport.scripts[0]
+
+    def test_a_single_job_query_does_not(self, config):
+        # --jobs already narrows to one job; its steps are what you asked for.
+        transport = RecordingTransport(
+            [CommandResult(exit_code=0, stdout="", stderr="", duration_seconds=0.0)]
+        )
+        server, _ = build_server(config, transport=transport)
+        run(server.call_tool("sacct", {"job_id": "123456"}))
+        assert "--allocations" not in transport.scripts[0]
